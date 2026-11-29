@@ -130,7 +130,22 @@ Two staging areas feed that memory, and neither is a to-do list:
   aging - an idea sitting there for a year is fine. get_landscape reports only
   how many are open; use research_list when the user asks. It leaves by
   graduating to the tray or by being killed on purpose, with the reason
-  recorded.`;
+  recorded.
+
+The 30-day rule: an entity nobody has touched for 30 days goes to sleep. Its
+summary becomes an "[ASLEEP since ...]" stub and its observations move to an
+archive - nothing is deleted. Opening it (get_entity, get_observation) or a
+search landing on it wakes it whole; the result says "woke". So:
+- before saving something new, search first - including for sleepers - and add
+  to the related entity instead of creating a second one. Never recreate an
+  entity that is merely asleep.
+- the user never has to sort, rate, keep or kill anything. Coming back to a
+  topic keeps it awake; silence lets it sleep. Do not ask "still want this?".
+- protect an observation (protect_observation) when it must always be in view:
+  an entity holding a protected fact never sleeps. Core entities and entities
+  with an open reminder never sleep either.
+- when the Groom Report lists FAT entities or observations, shorten them with
+  condense_observation (the original is kept; restore_observation undoes it).`;
 
 app.post('/atlas-mcp', authCheck, async (req, res) => {
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });

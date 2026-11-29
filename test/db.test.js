@@ -20,16 +20,17 @@ test.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 test('blank slate: an empty database migrates to the current schema', () => {
   const raw = new DatabaseSync(process.env.ATLAS_DB_PATH, { readOnly: true });
   const version = raw.prepare('PRAGMA user_version').get().user_version;
-  assert.strictEqual(version, 5, 'fresh database should land on the current user_version');
+  assert.strictEqual(version, 6, 'fresh database should land on the current user_version');
 
   const tables = raw.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((r) => r.name);
   for (const expected of ['entities', 'observations', 'events', 'reminders', 'audit_log',
-    'groom_meta', 'pending_items', 'research_items', 'entity_aliases']) {
+    'groom_meta', 'pending_items', 'research_items', 'entity_aliases', 'entity_archive', 'obs_archive']) {
     assert.ok(tables.includes(expected), `missing table ${expected}`);
   }
 
   const cols = raw.prepare("PRAGMA table_info(entities)").all().map((c) => c.name);
   assert.ok(cols.includes('core'), 'entities should have a core column');
+  assert.ok(cols.includes('last_used') && cols.includes('asleep_at'), 'entities should have the 30-day rule columns');
 });
 
 test('observations: add, update in place, protect, delete', () => {

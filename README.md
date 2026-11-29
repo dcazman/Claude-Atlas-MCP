@@ -105,6 +105,19 @@ Every entity has a **core** flag, off by default. `get_landscape` only returns c
 
 The reasoning: the default boot call should stay small and predictable no matter how much history you've piled up, and the explicit two-tier shape (rather than something that fades entities out automatically over time) matches how the rest of Atlas already works — nothing here happens silently. When you genuinely need everything, `get_landscape` takes `all: true`, and `list_entities` gives you a lightweight name/summary/core-flag/observation-count sweep over the whole section without dragging every observation along, for a browse pass before you decide what to promote or evict.
 
+### The 30-day rule
+
+Memory that only grows gets slower and noisier to use, and most of what gets recorded is never looked at again. So an entity nobody has touched for 30 days **goes to sleep**: it keeps its name and id, its summary becomes a one-line `[ASLEEP since …]` stub, and its observations move to an archive under their own ids. Nothing is deleted.
+
+- **A touch** is any edit, opening it (`get_entity`, `get_observation`), or being in the top three results of a `search`. Sync jobs can read without touching (`no_touch`, or `ATLAS_NO_TOUCH_CALLERS`).
+- **Waking is automatic and whole.** Opening a sleeper, or a search landing on it, puts every observation back exactly as it was and says so (`woke`). Search looks through sleeping text too, with its own result slots, so a sleeping detail is still findable.
+- **Some things never sleep:** an entity holding a protected observation, a core entity, an entity with an open reminder, and the Groom Report.
+- **Nobody has to sort anything.** Coming back to a topic keeps it awake; silence lets it sleep. There is no keep/kill prompt.
+
+This is the one thing Atlas does on its own, and it is built to be safe to leave on: it is lossless and self-reversing, the nightly groom lists what it *would* put to sleep for a week before it starts (`ATLAS_SLEEP_REPORT_ONLY_DAYS`), it works in small nightly batches, and every run is written to the Groom Report. Set `ATLAS_SLEEP_DAYS=0` to turn it off.
+
+The companion tool is `condense_observation`: rewrite a long, diary-style fact shorter and the original is kept in the same archive, still searchable, with `restore_observation` to put it back. The Groom Report lists what is worth condensing (`FAT` lines).
+
 **How you actually see this stuff.** `get_landscape` is the one call Claude makes at the start of a conversation, so anything that needs your attention has to come back in it:
 
 | Surface | In the landscape | Why |
@@ -118,12 +131,12 @@ So "capture now, decide later" works: whatever you drop in the tray mid-conversa
 
 ## Tools
 
-35 MCP tools.
+37 MCP tools.
 
 **Reading**
 - `get_landscape` — the bounded view of a section (with `shared` merged in): core entities with their observations, due reminders, untriaged tray items, and a count of open shelf ideas. Call at the start of a conversation to get oriented. Pass `all: true` for the old full-dump behavior.
-- `search` — keyword search across entities, observations, and history.
-- `get_entity` — one entity and its observations by name.
+- `search` — keyword search across entities, observations, and history. Sleeping entities are searched too; their rows come after the live ones, marked `asleep` (or `woke`).
+- `get_entity` — one entity and its observations by name. Opening it resets its 30-day clock and wakes it if it was asleep.
 - `list_entities` — every entity in a section, core or not, with name/summary/core flag/observation count only — a lightweight full-coverage sweep, never observation bodies.
 - `get_observation` — fetch up to 20 observations directly by id. Ids are stable and never reused, which makes them a cheap way to hand specific facts from one conversation to the next.
 - `get_history` — the timeline of logged events.
@@ -134,6 +147,7 @@ So "capture now, decide later" works: whatever you drop in the tray mid-conversa
 - `add_observation` — attach a fact to an entity. Same alias/similarity gate as `upsert_entity` on creation.
 - `update_observation` — edit a fact in place; the id stays stable. Works on protected rows.
 - `remove_observation` — drop a fact that's stale or done (refuses if protected).
+- `condense_observation` / `restore_observation` — rewrite a long observation shorter while keeping the original in the archive (still searchable), or put the original back. Never allowed on protected observations.
 - `protect_observation` / `unprotect_observation` — mark a fact undeletable, or lift that.
 - `remove_entity` — delete an entity and its observations (refuses if any is protected).
 - `merge_entity` — fold a duplicate entity into the one you're keeping; moves its observations over and records the duplicate name as a permanent alias.
@@ -183,13 +197,17 @@ is enough to wire this to email, a chat webhook, or a phone notification.
 ## Groom worker
 
 `src/groom.js` runs nightly inside the server process (no host cron needed), or
-on demand with `npm run groom`. It's intentionally report-only and mechanical —
-no LLM calls, no deletion of your data:
+on demand with `npm run groom`. It's intentionally mechanical — no LLM calls,
+no deletion of your data — and, apart from the 30-day rule, report-only:
+
+- opens each report with a `SIZE` line (live text, entity and observation counts, how many are asleep)
+- flags `FAT` entities (over 10K characters of unprotected text) and observations (over 2K) as candidates for `condense_observation`
+- applies the 30-day rule: lists what it *would* put to sleep for the first week, then puts at most 25 entities per section to sleep each night (see above)
 
 - flags likely near-duplicate observations within an entity
 - flags dormant entities (60+ days untouched) as archive/compress candidates
 - flags long-dismissed reminders (90+ days) as removal candidates
-- rotates its own `audit_log` (90+ days) — the only thing it actually deletes
+- rotates its own `audit_log` (90+ days) — the only thing it actually deletes (sleeping moves text to the archive; it deletes nothing)
 - skips entities untouched since the last run, so repeat runs are cheap
 
 Findings land in a per-section "Groom Report" entity for you (or Claude) to act on.
@@ -242,6 +260,13 @@ All optional. Set via `.env` (see `.env.example`) or the environment:
 | `ATLAS_TOKEN` | One or more `caller:secret:scope` triples, comma-separated. Scope is mandatory — `work` (reaches `work`+`shared`), `personal` (reaches `personal`+`shared`), or `shared` (reaches `shared` only). Enforced server-side on every call; out-of-scope requests get a 403 and are logged. **If unset, Atlas generates a token per scope on first start and saves them to `first-run-tokens.txt` in the data directory.** |
 | `ATLAS_TZ` | IANA timezone for reminders, the time footer, and the groom window (e.g. `America/Chicago`, `Europe/Berlin`). Defaults to the host TZ, then UTC. |
 | `ATLAS_GROOM_HOUR` | Hour of the local day the nightly groom may start (0–23, default 4). |
+| `ATLAS_SLEEP_DAYS` | Days untouched before an entity goes to sleep (default 30). `0` turns the 30-day rule off. |
+| `ATLAS_SLEEP_BATCH` | Most entities put to sleep per section per night (default 25). |
+| `ATLAS_SLEEP_REPORT_ONLY_DAYS` | After the rule's first run, days it only reports before it starts sleeping anything (default 7). |
+| `ATLAS_SEARCH_TOUCH_TOP` | How many top search results count as a touch, and how many sleepers one search may wake (default 3). |
+| `ATLAS_NO_TOUCH_CALLERS` | Token caller names whose reads never touch or wake anything — for sync or export jobs (default `groom-worker`). |
+| `ATLAS_AUDIT_SKIP_TOOLS` | Read-only polls that are answered but not written to `audit_log` (default `list_due_reminders,pending_list`). Set it empty to log every call. Denied calls are always logged. |
+| `ATLAS_FAT_ENTITY_CHARS` / `ATLAS_FAT_OBS_CHARS` | Size at which the groom flags an entity / an observation as FAT (defaults 10000 / 2000). |
 | `PORT` | Listen port (default 7784). |
 | `ATLAS_DB_PATH` | Path to the SQLite file (default `../data/atlas.db` relative to `src/`; the Docker image uses `/app/data/atlas.db`). |
 
@@ -263,7 +288,8 @@ npm test
 Every run starts from an empty database, so the suite doubles as the blank-slate
 check: schema builds from nothing, the token scope matrix holds (including that
 out-of-scope ids are indistinguishable from nonexistent ones), timed reminders
-fire exactly once, and the funnel moves items the way it claims to.
+fire exactly once, the funnel moves items the way it claims to, and putting
+an entity to sleep and waking it again loses nothing.
 
 ## Security
 
@@ -271,7 +297,8 @@ See [SECURITY.md](SECURITY.md) for the threat model, deployment hardening notes,
 
 ## Changes
 
-See [CHANGELOG.md](CHANGELOG.md). The short version: v4 bounded `get_landscape`
+See [CHANGELOG.md](CHANGELOG.md). The short version: v5 added the 30-day rule
+(untouched entities sleep and wake themselves) and condense/restore; v4 bounded `get_landscape`
 to a core memory tier and added entity merge/dedup tooling; v3 added the tray,
 the shelf, timed reminders, observation-id addressing, and a zero-config start.
 

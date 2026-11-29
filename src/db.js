@@ -2,6 +2,7 @@ const { DatabaseSync } = require('node:sqlite');
 const path = require('node:path');
 const fs = require('node:fs');
 const tz = require('./tz');
+const cfg = require('./config');
 
 const DB_PATH = process.env.ATLAS_DB_PATH || path.join(__dirname, '..', 'data', 'atlas.db');
 
@@ -10,6 +11,9 @@ fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
 const db = new DatabaseSync(DB_PATH);
 
 db.exec('PRAGMA journal_mode = WAL;');
+// The nightly groom runs as a second process against the same file; wait for
+// its short write transactions instead of failing with "database is locked".
+db.exec('PRAGMA busy_timeout = 5000;');
 
 // ---------------------------------------------------------------------------
 // v2 MIGRATION (idempotent, guarded by PRAGMA user_version)
@@ -138,6 +142,23 @@ if (db.prepare('PRAGMA user_version').get().user_version < 5) {
   console.log('atlas v5 migration complete (entity aliases)');
 }
 
+// ---------------------------------------------------------------------------
+// v6 MIGRATION (additive, idempotent, guarded by PRAGMA user_version)
+// THE 30-DAY RULE. entities.last_used is the touch clock (NULL = fall back to
+// updated_at) and entities.asleep_at marks a sleeping entity. A sleeping
+// entity keeps its row, id and name; its summary is swapped for a one-line
+// stub and its observations move to obs_archive (kind 'sleep') under their own
+// ids. Nothing is deleted, and opening it or a search landing on it wakes it
+// whole. obs_archive also keeps the original of any observation that was
+// condensed (kind 'condensed') so a rewrite can always be undone.
+// ---------------------------------------------------------------------------
+if (db.prepare('PRAGMA user_version').get().user_version < 6) {
+  try { db.exec('ALTER TABLE entities ADD COLUMN last_used TEXT'); } catch (e) { /* fresh DB or already present */ }
+  try { db.exec('ALTER TABLE entities ADD COLUMN asleep_at TEXT'); } catch (e) { /* fresh DB or already present */ }
+  db.exec('PRAGMA user_version = 6;');
+  console.log('atlas v6 migration complete (30-day rule, condense/restore)');
+}
+
 db.exec(`
   PRAGMA foreign_keys = ON;
 
@@ -148,6 +169,8 @@ db.exec(`
     summary TEXT,
     core INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    last_used TEXT,
+    asleep_at TEXT,
     UNIQUE(section, name)
   );
 
@@ -238,6 +261,29 @@ db.exec(`
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
 
+  -- THE ARCHIVE (v6). A sleeping entity's real summary waits in
+  -- entity_archive; its observations wait in obs_archive (kind 'sleep') with
+  -- their original ids. kind 'condensed' rows are the originals kept when an
+  -- observation was rewritten shorter with condense_observation.
+  CREATE TABLE IF NOT EXISTS entity_archive (
+    entity_id INTEGER PRIMARY KEY REFERENCES entities(id) ON DELETE CASCADE,
+    summary TEXT,
+    archived_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS obs_archive (
+    archive_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL CHECK (kind IN ('sleep','condensed')),
+    id INTEGER NOT NULL,
+    entity_id INTEGER NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+    content TEXT NOT NULL,
+    protected INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    archived_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_obs_archive_entity ON obs_archive(entity_id, kind);
+  CREATE INDEX IF NOT EXISTS idx_obs_archive_id ON obs_archive(id);
   CREATE INDEX IF NOT EXISTS idx_entities_section ON entities(section);
   CREATE INDEX IF NOT EXISTS idx_entities_section_core ON entities(section, core);
   CREATE INDEX IF NOT EXISTS idx_observations_entity ON observations(entity_id);
@@ -326,6 +372,9 @@ function mergeEntity(section, fromName, intoName) {
   if (!from) return { ok: false, reason: 'from_not_found' };
   if (!into) return { ok: false, reason: 'into_not_found' };
   if (from.id === into.id) return { ok: false, reason: 'same_entity' };
+  // A sleeping side is woken first so every observation is live for the move.
+  wakeEntity(from.id);
+  wakeEntity(into.id);
   const fromObs = db.prepare('SELECT id, content, protected FROM observations WHERE entity_id = ?').all(from.id);
   for (const o of fromObs) {
     if (o.protected) {
@@ -345,8 +394,133 @@ function findEntity(section, name) {
   return db.prepare('SELECT id, name, summary, core, updated_at FROM entities WHERE section = ? AND name = ?').get(section, name);
 }
 
+// An edit: wakes a sleeping entity first (so nothing is ever written next to an
+// archived half), then resets both clocks.
 function touchEntity(id) {
-  db.prepare("UPDATE entities SET updated_at = datetime('now') WHERE id = ?").run(id);
+  wakeEntity(id);
+  db.prepare("UPDATE entities SET updated_at = datetime('now'), last_used = datetime('now') WHERE id = ?").run(id);
+}
+
+// ---------------------------------------------------------------------------
+// THE 30-DAY RULE - sleep / wake / touch.
+// A touch = any edit, opening it (get_entity / get_observation), or being in
+// the top SEARCH_TOUCH_TOP results of a search. Machine reads (touch: false)
+// neither touch nor wake.
+// ---------------------------------------------------------------------------
+function markUsed(id) {
+  db.prepare("UPDATE entities SET last_used = datetime('now') WHERE id = ?").run(id);
+}
+
+// Wake-and-touch, for writes that do not bump updated_at (log_event, reminders).
+function useEntity(id) {
+  wakeEntity(id);
+  markUsed(id);
+}
+
+// Run fn inside one write transaction. Calls nest: an inner call joins the
+// outer transaction, and any throw rolls the whole thing back.
+let txDepth = 0;
+function atomically(fn) {
+  if (txDepth > 0) return fn();
+  db.exec('BEGIN IMMEDIATE');
+  txDepth = 1;
+  try {
+    const out = fn();
+    db.exec('COMMIT');
+    return out;
+  } catch (e) {
+    try { db.exec('ROLLBACK'); } catch (_) { /* already closed */ }
+    throw e;
+  } finally {
+    txDepth = 0;
+  }
+}
+
+const STUB_RE = /^\[ASLEEP since /;
+function sleepStub(e, firstObs) {
+  const day = new Date().toISOString().slice(0, 10);
+  const src = (e.summary || '').trim() || (firstObs || '').trim() || e.name;
+  const line = src.replace(/\s+/g, ' ');
+  return `[ASLEEP since ${day}] ${line.length > 140 ? line.slice(0, 137) + '...' : line} (open it to wake it)`;
+}
+
+// Why an entity can never sleep, or null: the Groom Report, anything in the
+// core tier, anything holding a protected observation, anything with an open
+// reminder attached.
+function sleepBlocker(e) {
+  if (e.name === 'Groom Report') return 'groom_report';
+  if (e.core) return 'core';
+  if (db.prepare('SELECT 1 FROM observations WHERE entity_id = ? AND protected = 1 LIMIT 1').get(e.id)) return 'protected';
+  if (db.prepare('SELECT 1 FROM reminders WHERE entity_id = ? AND dismissed_at IS NULL LIMIT 1').get(e.id)) return 'open_reminder';
+  return null;
+}
+
+// Entities in a section past the window, oldest clock first, blockers removed.
+function sleepCandidates(section, days = cfg.SLEEP_DAYS) {
+  if (!days || days <= 0) return [];
+  return db.prepare(
+    `SELECT id, section, name, summary, core, COALESCE(last_used, updated_at) AS last_used FROM entities
+     WHERE section = ? AND asleep_at IS NULL AND COALESCE(last_used, updated_at) < datetime('now', ?)
+     ORDER BY COALESCE(last_used, updated_at) ASC, id ASC`
+  ).all(section, `-${days} days`).filter((e) => !sleepBlocker(e));
+}
+
+function sleepEntity(id) {
+  return atomically(() => {
+    const e = db.prepare('SELECT id, section, name, summary, core, asleep_at FROM entities WHERE id = ?').get(id);
+    if (!e) return { ok: false, reason: 'not_found' };
+    if (e.asleep_at) return { ok: false, reason: 'already_asleep' };
+    const blocker = sleepBlocker(e);
+    if (blocker) return { ok: false, reason: blocker };
+    const first = db.prepare('SELECT content FROM observations WHERE entity_id = ? ORDER BY updated_at DESC, id DESC LIMIT 1').get(id);
+    db.prepare('INSERT OR REPLACE INTO entity_archive (entity_id, summary) VALUES (?, ?)').run(id, e.summary);
+    db.prepare(
+      `INSERT INTO obs_archive (kind, id, entity_id, content, protected, updated_at)
+       SELECT 'sleep', id, entity_id, content, protected, updated_at FROM observations WHERE entity_id = ?`
+    ).run(id);
+    const moved = Number(db.prepare('DELETE FROM observations WHERE entity_id = ?').run(id).changes);
+    db.prepare("UPDATE entities SET asleep_at = datetime('now'), summary = ? WHERE id = ?").run(sleepStub(e, first && first.content), id);
+    return { ok: true, name: e.name, archived: moved };
+  });
+}
+
+// Whole wake: every observation back under its own id. touch=false (a machine
+// read or the groom) wakes without resetting the clock.
+function wakeEntity(id, { touch = true } = {}) {
+  const row = db.prepare('SELECT asleep_at FROM entities WHERE id = ?').get(id);
+  if (!row || !row.asleep_at) return false;
+  return atomically(() => {
+    const e = db.prepare('SELECT id, summary, asleep_at FROM entities WHERE id = ?').get(id);
+    if (!e || !e.asleep_at) return false;
+    const arch = db.prepare('SELECT summary FROM entity_archive WHERE entity_id = ?').get(id);
+    const ins = db.prepare('INSERT INTO observations (id, entity_id, content, protected, updated_at) VALUES (?, ?, ?, ?, ?)');
+    for (const o of db.prepare("SELECT * FROM obs_archive WHERE entity_id = ? AND kind = 'sleep' ORDER BY id").all(id)) {
+      ins.run(o.id, id, o.content, o.protected, o.updated_at);
+    }
+    db.prepare("DELETE FROM obs_archive WHERE entity_id = ? AND kind = 'sleep'").run(id);
+    db.prepare('DELETE FROM entity_archive WHERE entity_id = ?').run(id);
+    // A summary someone set while it slept wins over the archived one.
+    const summary = STUB_RE.test(e.summary || '') ? (arch ? arch.summary : null) : e.summary;
+    db.prepare(`UPDATE entities SET asleep_at = NULL, summary = ?${touch ? ", last_used = datetime('now')" : ''} WHERE id = ?`).run(summary, id);
+    return true;
+  });
+}
+
+// If this observation id belongs to a sleeping entity in the section, wake it,
+// so an edit by id never has to care whether its target was asleep.
+function wakeForObservation(section, observationId) {
+  const row = db.prepare(
+    `SELECT a.entity_id FROM obs_archive a JOIN entities ent ON ent.id = a.entity_id
+     WHERE a.id = ? AND a.kind = 'sleep' AND ent.section = ?`
+  ).get(observationId, section);
+  return row ? wakeEntity(row.entity_id) : false;
+}
+
+// A tombstone's observations, shaped like live ones (machine reads only).
+function archivedObservations(entityId) {
+  return db.prepare(
+    "SELECT id, content, protected, updated_at FROM obs_archive WHERE entity_id = ? AND kind = 'sleep' ORDER BY updated_at DESC"
+  ).all(entityId);
 }
 
 function ensureEntity(section, name) {
@@ -364,18 +538,22 @@ function ensureEntity(section, name) {
 function setEntityCore(section, name, value) {
   const entity = findEntity(section, name);
   if (!entity) return { ok: false, reason: 'not_found' };
+  if (value) wakeEntity(entity.id); // core entities never sleep
   db.prepare('UPDATE entities SET core = ? WHERE id = ?').run(value ? 1 : 0, entity.id);
   return { ok: true, name, core: value ? 1 : 0 };
 }
 
 function sectionEntities(section, { coreOnly = false } = {}) {
   const sql = coreOnly
-    ? 'SELECT id, name, summary, core, updated_at FROM entities WHERE section = ? AND core = 1 ORDER BY updated_at DESC'
-    : 'SELECT id, name, summary, core, updated_at FROM entities WHERE section = ? ORDER BY updated_at DESC';
+    ? 'SELECT id, name, summary, core, updated_at, asleep_at FROM entities WHERE section = ? AND core = 1 ORDER BY updated_at DESC'
+    : 'SELECT id, name, summary, core, updated_at, asleep_at FROM entities WHERE section = ? ORDER BY updated_at DESC';
   const entities = db.prepare(sql).all(section);
 
   for (const e of entities) {
     e.section = section;
+    // A sleeping entity shows as its one-line stub; its text is in the archive.
+    if (e.asleep_at) e.asleep = true;
+    delete e.asleep_at;
     e.observations = db.prepare(
       'SELECT id, content, protected, updated_at FROM observations WHERE entity_id = ? ORDER BY updated_at DESC'
     ).all(e.id);
@@ -390,18 +568,19 @@ function sectionEntities(section, { coreOnly = false } = {}) {
 // view and get_entity's one-topic-in-full: use this for a browse/audit pass
 // over everything, then get_entity on whichever ones need a closer look.
 function listEntities(section) {
-  const withCounts = (rows, sec) => rows.map((r) => ({
+  const withCounts = (rows, sec) => rows.map(({ asleep_at, ...r }) => ({
     ...r,
     section: sec,
     observation_count: db.prepare('SELECT COUNT(*) n FROM observations WHERE entity_id = ?').get(r.id).n,
+    ...(asleep_at ? { asleep: true, archived_count: db.prepare("SELECT COUNT(*) n FROM obs_archive WHERE entity_id = ? AND kind = 'sleep'").get(r.id).n } : {}),
   }));
   const own = withCounts(
-    db.prepare('SELECT id, name, summary, core, updated_at FROM entities WHERE section = ? ORDER BY updated_at DESC').all(section),
+    db.prepare('SELECT id, name, summary, core, updated_at, asleep_at FROM entities WHERE section = ? ORDER BY updated_at DESC').all(section),
     section
   );
   if (section === 'shared') return own;
   const shared = withCounts(
-    db.prepare("SELECT id, name, summary, core, updated_at FROM entities WHERE section = 'shared' ORDER BY updated_at DESC").all(),
+    db.prepare("SELECT id, name, summary, core, updated_at, asleep_at FROM entities WHERE section = 'shared' ORDER BY updated_at DESC").all(),
     'shared'
   );
   return own.concat(shared);
@@ -435,13 +614,31 @@ function getLandscape(section, { all = false } = {}) {
   return { reminders, tray, shelf: { open: shelfOpen }, entities, view: all ? 'all' : 'core' };
 }
 
-function getEntity(section, name) {
+// Opening an entity is a touch: it resets the 30-day clock and, if the entity
+// was asleep, wakes it whole first. touch=false (sync jobs) reads a sleeper's
+// archived text in place and changes nothing.
+function getEntity(section, name, { touch = true } = {}) {
   const entity = findEntity(section, name);
   if (!entity) return null;
 
-  entity.observations = db.prepare(
-    'SELECT id, content, protected, updated_at FROM observations WHERE entity_id = ? ORDER BY updated_at DESC'
-  ).all(entity.id);
+  const state = db.prepare('SELECT asleep_at FROM entities WHERE id = ?').get(entity.id);
+  if (state.asleep_at) {
+    if (touch) {
+      wakeEntity(entity.id);
+      entity.summary = db.prepare('SELECT summary FROM entities WHERE id = ?').get(entity.id).summary;
+      entity.woke = `Woken from sleep (asleep since ${state.asleep_at}); every observation restored.`;
+    } else {
+      entity.asleep = true;
+      entity.asleep_since = state.asleep_at;
+    }
+  }
+  if (touch) markUsed(entity.id);
+
+  entity.observations = entity.asleep
+    ? archivedObservations(entity.id)
+    : db.prepare(
+      'SELECT id, content, protected, updated_at FROM observations WHERE entity_id = ? ORDER BY updated_at DESC'
+    ).all(entity.id);
 
   entity.recent_events = db.prepare(
     'SELECT id, content, created_at FROM events WHERE entity_id = ? ORDER BY created_at DESC LIMIT 10'
@@ -462,7 +659,8 @@ function upsertEntity(section, name, summary) {
   let similar = [];
   if (existing) {
     if (summary !== undefined && summary !== null) {
-      db.prepare("UPDATE entities SET summary = ?, updated_at = datetime('now') WHERE id = ?").run(summary, existing.id);
+      wakeEntity(existing.id);
+      db.prepare("UPDATE entities SET summary = ?, updated_at = datetime('now'), last_used = datetime('now') WHERE id = ?").run(summary, existing.id);
     } else {
       touchEntity(existing.id);
     }
@@ -513,23 +711,50 @@ function getObservation(section, observationId) {
 // `missing`, so a token cannot probe whether an ID exists outside its scope.
 // (IDs are AUTOINCREMENT and never recycled, so a missing ID was deleted or
 // never issued - it is never someone else's row wearing that number.)
-function getObservationsByIds(allowedSections, ids) {
-  const stmt = db.prepare(
-    `SELECT o.id, o.content, o.protected, o.updated_at, ent.name AS entity, ent.section AS section
+function getObservationsByIds(allowedSections, ids, { touch = true } = {}) {
+  const live = db.prepare(
+    `SELECT o.id, o.content, o.protected, o.updated_at, o.entity_id, ent.name AS entity, ent.section AS section
      FROM observations o JOIN entities ent ON ent.id = o.entity_id
      WHERE o.id = ?`
+  );
+  const archived = db.prepare(
+    `SELECT a.kind, a.id, a.content, a.protected, a.updated_at, a.entity_id, ent.name AS entity, ent.section AS section
+     FROM obs_archive a JOIN entities ent ON ent.id = a.entity_id
+     WHERE a.id = ? ORDER BY (a.kind = 'sleep') DESC, a.archive_id DESC LIMIT 1`
   );
   const observations = [];
   const missing = [];
   for (const id of ids) {
-    const row = stmt.get(id);
-    if (row && allowedSections.includes(row.section)) observations.push(row);
-    else missing.push(id);
+    let row = live.get(id);
+    if (!row) {
+      // Not live: it may belong to a sleeping entity (wake it, or show it in
+      // place for a machine read), or be an original dropped by condensing.
+      const a = archived.get(id);
+      if (a && allowedSections.includes(a.section)) {
+        if (a.kind === 'sleep' && touch) {
+          wakeEntity(a.entity_id);
+          row = live.get(id);
+          if (row) row.woke = true;
+        } else if (a.kind === 'sleep') {
+          const { kind, ...rest } = a;
+          row = { ...rest, asleep: true };
+        } else {
+          const { kind, ...rest } = a;
+          row = { ...rest, archived: 'condensed (dropped; restore_observation brings it back)' };
+        }
+      }
+    }
+    if (row && allowedSections.includes(row.section)) {
+      if (touch && !row.archived) markUsed(row.entity_id);
+      delete row.entity_id;
+      observations.push(row);
+    } else missing.push(id);
   }
   return { observations, missing };
 }
 
 function updateObservation(section, observationId, content) {
+  wakeForObservation(section, observationId);
   const obs = getObservation(section, observationId);
   if (!obs) return { ok: false, reason: 'not_found' };
   db.prepare("UPDATE observations SET content = ?, updated_at = datetime('now') WHERE id = ?").run(content, observationId);
@@ -538,6 +763,7 @@ function updateObservation(section, observationId, content) {
 }
 
 function setObservationProtected(section, observationId, value) {
+  wakeForObservation(section, observationId);
   const obs = getObservation(section, observationId);
   if (!obs) return { ok: false, reason: 'not_found' };
   db.prepare('UPDATE observations SET protected = ? WHERE id = ?').run(value ? 1 : 0, observationId);
@@ -545,6 +771,7 @@ function setObservationProtected(section, observationId, value) {
 }
 
 function removeObservation(section, observationId) {
+  wakeForObservation(section, observationId);
   const obs = getObservation(section, observationId);
   if (!obs) return { ok: false, reason: 'not_found' };
   if (obs.protected) return { ok: false, reason: 'protected' };
@@ -552,10 +779,98 @@ function removeObservation(section, observationId) {
   return { ok: true };
 }
 
+// ---------------------------------------------------------------------------
+// CONDENSE / RESTORE. A long, diary-style observation can be rewritten shorter
+// without losing anything: the original goes to obs_archive (kind 'condensed'),
+// stays searchable, and restore_observation puts it back. Passing an empty
+// string drops the observation from the live entity (the original is kept the
+// same way). Protected observations are never condensed.
+// ---------------------------------------------------------------------------
+function condenseObservation(section, observationId, newContent) {
+  wakeForObservation(section, observationId);
+  const obs = getObservation(section, observationId);
+  if (!obs) return { ok: false, reason: 'not_found' };
+  if (obs.protected) return { ok: false, reason: 'protected' };
+  const text = (newContent ?? '').trim();
+  return atomically(() => {
+    db.prepare(
+      "INSERT INTO obs_archive (kind, id, entity_id, content, protected, updated_at) VALUES ('condensed', ?, ?, ?, ?, ?)"
+    ).run(obs.id, obs.entity_id, obs.content, obs.protected, obs.updated_at);
+    if (text === '') {
+      db.prepare('DELETE FROM observations WHERE id = ?').run(obs.id);
+    } else {
+      db.prepare("UPDATE observations SET content = ?, updated_at = datetime('now') WHERE id = ?").run(text, obs.id);
+    }
+    touchEntity(obs.entity_id);
+    return { ok: true, observation_id: Number(obs.id), entity: obs.entity, dropped: text === '', saved_chars: obs.content.length - text.length };
+  });
+}
+
+function restoreObservation(section, observationId) {
+  const arch = db.prepare(
+    `SELECT a.* FROM obs_archive a JOIN entities ent ON ent.id = a.entity_id
+     WHERE a.id = ? AND a.kind = 'condensed' AND ent.section = ? ORDER BY a.archive_id DESC LIMIT 1`
+  ).get(observationId, section);
+  if (!arch) return { ok: false, reason: 'no_original' };
+  return atomically(() => {
+    wakeEntity(arch.entity_id);
+    const live = db.prepare('SELECT id, content, protected, updated_at FROM observations WHERE id = ?').get(observationId);
+    if (live) {
+      // Swap: the condensed text takes the original's place in the archive, so
+      // the condense can be redone (or compared) later.
+      db.prepare('UPDATE obs_archive SET content = ?, updated_at = ?, archived_at = datetime(\'now\') WHERE archive_id = ?')
+        .run(live.content, live.updated_at, arch.archive_id);
+      db.prepare('UPDATE observations SET content = ?, updated_at = ? WHERE id = ?').run(arch.content, arch.updated_at, observationId);
+    } else {
+      db.prepare('INSERT INTO observations (id, entity_id, content, protected, updated_at) VALUES (?, ?, ?, ?, ?)')
+        .run(arch.id, arch.entity_id, arch.content, arch.protected, arch.updated_at);
+      db.prepare('DELETE FROM obs_archive WHERE archive_id = ?').run(arch.archive_id);
+    }
+    touchEntity(arch.entity_id);
+    return { ok: true, observation_id: observationId, restored_chars: arch.content.length };
+  });
+}
+
+// What the groom calls FAT: an awake entity whose unprotected text (summary +
+// observations) is over the limit, and any unprotected observation over its own.
+function fatEntities(section, limit = cfg.FAT_ENTITY_CHARS) {
+  return db.prepare(
+    `SELECT e.name, COUNT(o.id) AS observations,
+            LENGTH(COALESCE(e.summary, '')) + COALESCE(SUM(LENGTH(o.content)), 0) AS chars
+     FROM entities e LEFT JOIN observations o ON o.entity_id = e.id AND o.protected = 0
+     WHERE e.section = ? AND e.asleep_at IS NULL AND e.name != 'Groom Report'
+     GROUP BY e.id HAVING chars > ? ORDER BY chars DESC`
+  ).all(section, limit);
+}
+
+function fatObservations(section, limit = cfg.FAT_OBS_CHARS) {
+  return db.prepare(
+    `SELECT o.id, LENGTH(o.content) AS chars, e.name AS entity
+     FROM observations o JOIN entities e ON e.id = o.entity_id
+     WHERE e.section = ? AND o.protected = 0 AND e.name != 'Groom Report' AND LENGTH(o.content) > ?
+     ORDER BY chars DESC`
+  ).all(section, limit);
+}
+
+function sectionSize(section) {
+  const one = (sql, ...a) => db.prepare(sql).get(...a).n;
+  return {
+    entities: one('SELECT COUNT(*) n FROM entities WHERE section = ?', section),
+    observations: one('SELECT COUNT(*) n FROM observations o JOIN entities e ON e.id = o.entity_id WHERE e.section = ?', section),
+    chars: one("SELECT COALESCE(SUM(LENGTH(o.content)), 0) n FROM observations o JOIN entities e ON e.id = o.entity_id WHERE e.section = ?", section)
+      + one("SELECT COALESCE(SUM(LENGTH(COALESCE(summary, ''))), 0) n FROM entities WHERE section = ?", section),
+    asleep: one('SELECT COUNT(*) n FROM entities WHERE section = ? AND asleep_at IS NOT NULL', section),
+    archived_rows: one('SELECT COUNT(*) n FROM obs_archive a JOIN entities e ON e.id = a.entity_id WHERE e.section = ?', section),
+    fat_entities: fatEntities(section).length,
+    fat_observations: fatObservations(section).length,
+  };
+}
+
 function logEvent(section, content, entityName) {
   let entityId = null;
   if (entityName) {
     entityId = ensureEntity(section, entityName).id;
+    useEntity(entityId);
   }
   const info = db.prepare('INSERT INTO events (section, entity_id, content) VALUES (?, ?, ?)').run(section, entityId, content);
   return { event_id: info.lastInsertRowid };
@@ -565,6 +880,7 @@ function createReminder(section, content, triggerDate, entityName, triggerTime) 
   let entityId = null;
   if (entityName) {
     entityId = ensureEntity(section, entityName).id;
+    useEntity(entityId); // an open reminder keeps its entity awake
   }
   // trigger_time is optional and must be HH:MM (24h), read in the display
   // timezone (ATLAS_TZ). Setting it makes the reminder TIMED: it becomes due at
@@ -668,15 +984,21 @@ function getHistory(section, limit, entityName) {
   ).all(section, cappedLimit);
 }
 
-function search(section, query) {
+// Keyword search. Sleeping details stay findable: archived text is searched
+// too and ranks BELOW every live result. Sleepers get their own slots (one
+// best row per sleeping entity, up to archiveLimit) and the originals of
+// condensed observations get theirs (condensedLimit), so neither can crowd the
+// other out. The top SEARCH_TOUCH_TOP entities are touched, and a sleeping
+// entity among them is woken whole. touch=false changes nothing.
+function search(section, query, { touch = true, archiveLimit = 5, condensedLimit = 3 } = {}) {
   const like = `%${query}%`;
 
-  const entities = db.prepare(
-    'SELECT id, name, summary FROM entities WHERE section = ? AND (name LIKE ? OR summary LIKE ?)'
+  const liveEntities = db.prepare(
+    'SELECT id, name, summary FROM entities WHERE section = ? AND asleep_at IS NULL AND (name LIKE ? OR summary LIKE ?)'
   ).all(section, like, like);
 
-  const observations = db.prepare(
-    `SELECT o.id, o.content, o.protected, o.updated_at, ent.name AS entity
+  const liveObs = db.prepare(
+    `SELECT o.id, o.content, o.protected, o.updated_at, ent.name AS entity, ent.id AS entity_id
      FROM observations o JOIN entities ent ON ent.id = o.entity_id
      WHERE ent.section = ? AND o.content LIKE ?`
   ).all(section, like);
@@ -687,7 +1009,59 @@ function search(section, query) {
      WHERE e.section = ? AND e.content LIKE ? ORDER BY e.created_at DESC LIMIT 50`
   ).all(section, like);
 
-  return { entities, observations, events };
+  // Sleeping entities matched by name or by their real (archived) summary.
+  const sleepingEntities = db.prepare(
+    `SELECT ent.id, ent.name, ent.summary FROM entities ent LEFT JOIN entity_archive x ON x.entity_id = ent.id
+     WHERE ent.section = ? AND ent.asleep_at IS NOT NULL AND (ent.name LIKE ? OR x.summary LIKE ?)`
+  ).all(section, like, like);
+
+  const archRows = db.prepare(
+    `SELECT a.archive_id, a.kind, a.id, a.content, a.protected, a.updated_at, ent.name AS entity, ent.id AS entity_id
+     FROM obs_archive a JOIN entities ent ON ent.id = a.entity_id
+     WHERE ent.section = ? AND a.content LIKE ? ORDER BY a.updated_at DESC, a.archive_id DESC LIMIT 500`
+  ).all(section, like);
+  const sleeperRows = [];
+  const condensedRows = [];
+  const seenSleeper = new Set();
+  for (const r of archRows) {
+    if (r.kind === 'sleep') {
+      if (seenSleeper.has(r.entity_id) || sleeperRows.length >= archiveLimit) continue;
+      seenSleeper.add(r.entity_id);
+      sleeperRows.push(r);
+    } else if (condensedRows.length < condensedLimit) {
+      condensedRows.push(r);
+    }
+  }
+
+  // Rank: live entity hits, live observations, sleeping entity hits, sleeping rows.
+  const ranked = [];
+  const pushRank = (id) => { if (id != null && !ranked.includes(id)) ranked.push(id); };
+  for (const e of liveEntities) pushRank(e.id);
+  for (const o of liveObs) pushRank(o.entity_id);
+  for (const e of sleepingEntities) pushRank(e.id);
+  for (const o of sleeperRows) pushRank(o.entity_id);
+
+  const asleepIds = new Set([...sleepingEntities.map((e) => e.id), ...sleeperRows.map((o) => o.entity_id)]);
+  const woke = new Map();
+  if (touch) {
+    for (const id of ranked.slice(0, cfg.SEARCH_TOUCH_TOP)) markUsed(id);
+    // Same cap for waking, so one broad query cannot wake everything.
+    for (const id of ranked.filter((x) => asleepIds.has(x)).slice(0, cfg.SEARCH_TOUCH_TOP)) {
+      if (wakeEntity(id)) woke.set(id, db.prepare('SELECT name, summary FROM entities WHERE id = ?').get(id));
+    }
+  }
+
+  const entities = liveEntities.concat(sleepingEntities.map((e) => (woke.has(e.id)
+    ? { id: e.id, name: e.name, summary: woke.get(e.id).summary, woke: true }
+    : { ...e, asleep: true })));
+  const strip = ({ entity_id, archive_id, kind, ...o }) => o;
+  const observations = liveObs.map(strip)
+    .concat(sleeperRows.map((o) => (woke.has(o.entity_id) ? { ...strip(o), woke: true } : { ...strip(o), asleep: true })))
+    .concat(condensedRows.map((o) => ({ ...strip(o), archived: 'condensed original' })));
+
+  const out = { entities, observations, events };
+  if (woke.size) out.woke = `Woken from sleep (every observation restored): ${[...woke.values()].map((w) => w.name).join('; ')}`;
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -843,6 +1217,15 @@ function setGroomMeta(key, value) {
 }
 
 module.exports = {
+  sleepEntity,
+  wakeEntity,
+  sleepCandidates,
+  sleepBlocker,
+  condenseObservation,
+  restoreObservation,
+  fatEntities,
+  fatObservations,
+  sectionSize,
   getLandscape,
   listEntities,
   getEntity,

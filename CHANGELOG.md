@@ -1,5 +1,59 @@
 # Changelog
 
+## v5 — 2026-11-28
+
+Memory that only grows gets slower and noisier. This release lets it tidy
+itself without losing anything, and without asking you to sort anything.
+
+**Behavior change — read this first.** The 30-day rule is **on by default**.
+After upgrading, the nightly groom spends a week only listing what it would
+put to sleep (`WOULD SLEEP` lines in the Groom Report), then starts sleeping
+untouched entities in batches of 25 per section a night. Sleeping is lossless
+and undoes itself the moment something is opened or found. To keep the old
+behavior, set `ATLAS_SLEEP_DAYS=0`.
+
+**Added**
+- **The 30-day rule** (schema v6: `entities.last_used`, `entities.asleep_at`,
+  `entity_archive`, `obs_archive`). An entity untouched for
+  `ATLAS_SLEEP_DAYS` goes to sleep: name and id kept, summary replaced by an
+  `[ASLEEP since …]` stub, observations moved to the archive under their own
+  ids. A touch is any edit, `get_entity`, `get_observation`, or a place in
+  the top three results of a `search`. Opening a sleeper or a search landing
+  on it wakes it whole and the result says `woke`. An entity with a protected
+  observation, a core entity, an entity with an open reminder, and the Groom
+  Report never sleep.
+- **Search covers sleeping text.** Archived rows come after live ones, marked
+  `asleep`. Sleepers get their own result slots (one best row per sleeping
+  entity) and condensed originals get theirs, so neither can crowd the other
+  out. One search wakes at most `ATLAS_SEARCH_TOUCH_TOP` sleepers.
+- **`condense_observation` / `restore_observation`.** Rewrite a long
+  observation shorter (or drop it with `""`); the original stays in the
+  archive, still searchable, and restore swaps it back. Never allowed on a
+  protected observation.
+- **Groom Report: `SIZE`, `FAT ENTITIES`, `FAT OBSERVATIONS`,
+  `WOULD SLEEP` / `SLEPT` lines.**
+- **`no_touch`** on `get_entity`, `get_observation` and `search`, and
+  `ATLAS_NO_TOUCH_CALLERS`, for sync and export jobs that must read without
+  resetting clocks or waking anything.
+- `src/config.js` with the new settings; all of them are in the README's
+  Configuration table and `.env.example`.
+
+**Changed**
+- **Two read-only polls are no longer audited** when allowed
+  (`list_due_reminders`, `pending_list`): a once-a-minute notifier was most
+  of the audit log. Denied calls are always logged. `ATLAS_AUDIT_SKIP_TOOLS=`
+  (empty) restores logging of every call.
+- `search` results put sleeping-entity hits after live ones and may carry
+  `asleep`, `woke` or `archived` markers; `list_entities` and
+  `get_landscape` mark sleepers with `asleep: true`.
+- SQLite `busy_timeout` is set on both the server and the groom connection,
+  so the nightly groom waits for a write instead of failing on a lock.
+
+**Tests**
+- 17 new tests (47 total): lossless sleep/wake, ids never reused, exemptions,
+  touch rules, wake on open / id / write / search, the search slot rule,
+  condense and restore, FAT flags, and the groom's report-only window.
+
 ## Unreleased — 2026-09-02
 
 **Security**

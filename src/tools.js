@@ -1,6 +1,7 @@
 const { z } = require('zod');
 const db = require('./db');
 const tz = require('./tz');
+const cfg = require('./config');
 
 const SECTION = z.enum(['work', 'personal', 'shared']).describe(
   'Which section of Atlas to operate on. Your token reaches its own section plus "shared"; anything else is refused server-side (403).'
@@ -67,12 +68,23 @@ function registerTools(server, auth) {
       const section = args.section;
       const allowed = auth.sections.includes(section);
       const prev = db.lastCallTime(auth.caller);
-      db.audit(auth.caller, name, section, allowed, allowed ? summarize(args) : 'DENIED out-of-scope');
+      // Pure polls are answered but not logged (a once-a-minute poller would
+      // otherwise be most of the audit log). A denied call is always logged.
+      if (!allowed || !cfg.AUDIT_SKIP_TOOLS.includes(name)) {
+        db.audit(auth.caller, name, section, allowed, allowed ? summarize(args) : 'DENIED out-of-scope');
+      }
       if (!allowed) return denied(auth, section);
       const result = await handler(args);
       return withFooter(result, auth.caller, prev);
     });
   }
+
+  // A read is a touch (it resets the 30-day clock and wakes a sleeper) unless
+  // the caller is a sync job (ATLAS_NO_TOUCH_CALLERS) or passes no_touch.
+  const touches = (args) => !(args && args.no_touch) && !cfg.NO_TOUCH_CALLERS.includes(auth.caller);
+  const NO_TOUCH = z.boolean().optional().describe(
+    'Set true for a machine read (sync, export, audit): nothing is touched or woken. Leave unset in normal use.'
+  );
 
   function summarize(args) {
     const parts = [];
@@ -178,13 +190,16 @@ function registerTools(server, auth) {
     title: 'Get entity',
     description:
       'Get full detail on one topic/project: its summary, all observations, and recent events. ' +
-      'Use this when asked to "look at X".',
+      'Use this when asked to "look at X". Opening an entity counts as using it (it resets the 30-day clock). ' +
+      'If the entity was asleep it is woken whole first and the result carries "woke" - nothing was lost.',
     inputSchema: {
       section: SECTION,
       name: z.string().describe('Entity name, e.g. "Home Network" or "Q3 Planning".'),
+      no_touch: NO_TOUCH,
     },
-  }, async ({ section, name }) => {
-    const entity = db.getEntity(section, name);
+  }, async (args) => {
+    const { section, name } = args;
+    const entity = db.getEntity(section, name, { touch: touches(args) });
     if (!entity) return text(`No entity named "${name}" in ${section}.`);
     return json(entity);
   });
@@ -198,14 +213,16 @@ function registerTools(server, auth) {
       'which makes them the cheapest way to hand specific facts from one conversation to the next: ' +
       'cite the ids in a handoff, then fetch exactly those instead of re-reading a whole entity. ' +
       'Ids you cannot reach - out of scope, deleted, or never issued - come back in "missing", ' +
-      'with no way to tell those cases apart.',
+      'with no way to tell those cases apart. An id that belongs to a sleeping entity wakes that entity.',
     inputSchema: {
       ids: z.array(z.number().int()).min(1).max(20).describe('Observation ids to fetch, e.g. [412, 87].'),
+      no_touch: NO_TOUCH,
     },
-  }, async ({ ids }) => {
+  }, async (args) => {
+    const { ids } = args;
     const prev = db.lastCallTime(auth.caller);
     db.audit(auth.caller, 'get_observation', null, true, `ids=${ids.join(',')}`);
-    return withFooter(json(db.getObservationsByIds(auth.sections, ids)), auth.caller, prev);
+    return withFooter(json(db.getObservationsByIds(auth.sections, ids, { touch: touches(args) })), auth.caller, prev);
   });
 
   guarded('upsert_entity', {
@@ -294,6 +311,42 @@ function registerTools(server, auth) {
     return json(r);
   });
 
+  guarded('condense_observation', {
+    title: 'Condense observation',
+    description:
+      'Rewrite a long, diary-style observation shorter without losing anything. The id stays the same; ' +
+      'the original text is kept in the archive (still found by search, tagged "condensed original") and ' +
+      'restore_observation puts it back. Keep current state, decisions, gotchas and numbers still needed; ' +
+      'drop the blow-by-blow. Pass an empty string to drop the observation from the live entity entirely ' +
+      '(the original is kept the same way). Refused on protected observations. Use it on what the Groom ' +
+      'Report lists as FAT.',
+    inputSchema: {
+      section: SECTION,
+      observation_id: z.number().int().describe('The id of the observation to condense.'),
+      content: z.string().describe('The shorter replacement text, or "" to drop it from the live entity.'),
+    },
+  }, async ({ section, observation_id, content }) => {
+    const r = db.condenseObservation(section, observation_id, content);
+    if (!r.ok && r.reason === 'protected') return text(`Observation ${observation_id} is protected - it is never condensed.`);
+    if (!r.ok) return text(`No observation ${observation_id} found in ${section}.`);
+    return json(r);
+  });
+
+  guarded('restore_observation', {
+    title: 'Restore observation',
+    description:
+      'Undo condense_observation: put the original text of an observation back under its id. The condensed ' +
+      'text is kept in the archive instead, so the two can be swapped again.',
+    inputSchema: {
+      section: SECTION,
+      observation_id: z.number().int().describe('The id of the observation to restore.'),
+    },
+  }, async ({ section, observation_id }) => {
+    const r = db.restoreObservation(section, observation_id);
+    if (!r.ok) return text(`No condensed original found for observation ${observation_id} in ${section}.`);
+    return json(r);
+  });
+
   guarded('protect_observation', {
     title: 'Protect observation',
     description:
@@ -374,13 +427,18 @@ function registerTools(server, auth) {
     title: 'Search',
     description:
       'Search entities, observations, and history events for a keyword. Use when you need ' +
-      'to find something but do not know the exact entity name.',
+      'to find something but do not know the exact entity name. Sleeping entities are searched too: ' +
+      'their rows come after the live ones, marked "asleep" (or "woke" when this search woke them). ' +
+      'Rows marked "archived" are the originals of observations that were condensed. Read the whole result ' +
+      'before deciding something is not in memory - and never recreate an entity that is merely asleep.',
     inputSchema: {
       section: SECTION,
       query: z.string().describe('Keyword or phrase to search for.'),
+      no_touch: NO_TOUCH,
     },
-  }, async ({ section, query }) => {
-    return json(db.search(section, query));
+  }, async (args) => {
+    const { section, query } = args;
+    return json(db.search(section, query, { touch: touches(args) }));
   });
 
   guarded('create_reminder', {
