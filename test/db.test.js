@@ -20,7 +20,7 @@ test.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 test('blank slate: an empty database migrates to the current schema', () => {
   const raw = new DatabaseSync(process.env.ATLAS_DB_PATH, { readOnly: true });
   const version = raw.prepare('PRAGMA user_version').get().user_version;
-  assert.strictEqual(version, 6, 'fresh database should land on the current user_version');
+  assert.strictEqual(version, 7, 'fresh database should land on the current user_version');
 
   const tables = raw.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((r) => r.name);
   for (const expected of ['entities', 'observations', 'events', 'reminders', 'audit_log',

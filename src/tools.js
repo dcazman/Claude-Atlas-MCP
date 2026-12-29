@@ -104,9 +104,7 @@ function registerTools(server, auth) {
   server.registerTool('get_time', {
     title: 'Get time',
     description:
-      `Get the current date and time (${tz.TZ}) plus elapsed time since your last Atlas call. ` +
-      'Very cheap. Call this on any turn involving dates, scheduling, or elapsed time when you have not ' +
-      'already touched Atlas this turn — never do date math from memory.',
+      `Current date and time (${tz.TZ}) plus elapsed time since your last Atlas call. Very cheap. Call it on any turn involving dates or elapsed time when you have not already touched Atlas - never do date math from memory.`,
     inputSchema: {},
   }, async () => {
     const prev = db.lastCallTime(auth.caller);
@@ -117,18 +115,7 @@ function registerTools(server, auth) {
   guarded('get_landscape', {
     title: 'Get landscape',
     description:
-      'Get the current bounded state of a section: only entities currently marked "core" (the working-memory ' +
-      'tier - see promote_entity/evict_entity) and their observations, plus any due reminders (trigger_date ' +
-      'today or earlier, not yet dismissed), every untriaged tray item, and a count of open shelf ideas. ' +
-      'The "shared" section is automatically merged in - entities, reminders and tray items are tagged with their origin section. ' +
-      'Call this at the start of a conversation to get oriented on what is going on. ' +
-      'If reminders come back non-empty, surface them to the user near the top of your reply - ' +
-      'that is the whole point of a reminder. Dismiss one with dismiss_reminder once handled or acknowledged. ' +
-      'If the tray is non-empty, mention that items are waiting for triage (briefly - it is not the agenda) ' +
-      'and offer to work through them. The shelf count is context only: mention it if it is relevant, ' +
-      'but never push the user to act on ideas - the shelf has no deadlines. ' +
-      'If what you need is not in this bounded view, try search or get_entity by name before reaching for ' +
-      'all=true - a full dump is the worst case, not the normal path.',
+      'Bounded view of a section: entities marked core (the working-memory tier; see promote_entity / evict_entity) with their observations, due reminders, untriaged tray items, and a count of open shelf ideas. Shared is merged in and tagged by section. Call at the start of a conversation. Surface due reminders near the top of your reply; mention a waiting tray briefly and offer to triage it; never push the user on shelf ideas. Prefer search or get_entity before all=true, which can be very large.',
     inputSchema: {
       section: SECTION,
       all: z.boolean().optional().describe(
@@ -143,9 +130,7 @@ function registerTools(server, auth) {
   guarded('promote_entity', {
     title: 'Promote entity to core',
     description:
-      'Move an entity into the "now" working-memory tier (core=1), so it shows up in get_landscape without ' +
-      'a full dump. Use when a topic just became active - e.g. it is what the current conversation is about. ' +
-      'This is deliberate, not automatic: nothing gets promoted just by being touched or created.',
+      'Mark an entity core so it appears in get_landscape. Deliberate only: nothing is promoted by being touched or created. Wakes a sleeper.',
     inputSchema: {
       section: SECTION,
       name: z.string().describe('Entity name to promote, e.g. "Home Network".'),
@@ -159,9 +144,7 @@ function registerTools(server, auth) {
   guarded('evict_entity', {
     title: 'Evict entity from core',
     description:
-      'Move an entity out of the "now" working-memory tier (core=0), back to the archive, where it is still ' +
-      'fully intact - reachable via search or get_entity by name, just no longer in the default get_landscape ' +
-      'view. Use when a topic is no longer active.',
+      'Take an entity out of core. It stays intact and reachable via search or get_entity, just not in the default landscape.',
     inputSchema: {
       section: SECTION,
       name: z.string().describe('Entity name to evict, e.g. "Home Network".'),
@@ -175,12 +158,7 @@ function registerTools(server, auth) {
   guarded('list_entities', {
     title: 'List all entities',
     description:
-      'Enumerate every entity in a section (own + shared merged), regardless of core/archived status - ' +
-      'name, summary, core flag, updated_at, and observation_count only, never observation bodies. This is ' +
-      'the lightweight full-coverage tool: get_landscape only shows core by default (and all=true drags every ' +
-      'observation along); search is keyword and does not guarantee full coverage; get_entity is one topic in ' +
-      'full. Use this for a browse/audit pass over everything, then get_entity on whichever ones actually need ' +
-      'a closer look.',
+      'Every entity in a section plus shared: name, summary, core, updated_at, observation_count and an asleep flag. No observation bodies - the cheap full-coverage browse. Use get_entity for one topic in full.',
     inputSchema: { section: SECTION },
   }, async ({ section }) => {
     return json(db.listEntities(section));
@@ -189,9 +167,7 @@ function registerTools(server, auth) {
   guarded('get_entity', {
     title: 'Get entity',
     description:
-      'Get full detail on one topic/project: its summary, all observations, and recent events. ' +
-      'Use this when asked to "look at X". Opening an entity counts as using it (it resets the 30-day clock). ' +
-      'If the entity was asleep it is woken whole first and the result carries "woke" - nothing was lost.',
+      'One topic in full: summary, observations and recent events. Opening a sleeper (summary starts "[ASLEEP since") wakes it whole. Use when asked to look at X.',
     inputSchema: {
       section: SECTION,
       name: z.string().describe('Entity name, e.g. "Home Network" or "Q3 Planning".'),
@@ -209,11 +185,7 @@ function registerTools(server, auth) {
   server.registerTool('get_observation', {
     title: 'Get observation by id',
     description:
-      'Fetch 1-20 observations directly by their id. Observation ids are stable and never reused, ' +
-      'which makes them the cheapest way to hand specific facts from one conversation to the next: ' +
-      'cite the ids in a handoff, then fetch exactly those instead of re-reading a whole entity. ' +
-      'Ids you cannot reach - out of scope, deleted, or never issued - come back in "missing", ' +
-      'with no way to tell those cases apart. An id that belongs to a sleeping entity wakes that entity.',
+      'Fetch 1-20 observations by id. Ids are stable and never reused, so cite them to hand specific facts to another conversation. Scope comes from each row\'s own section; out-of-scope and nonexistent ids both land in "missing". An id in a sleeping entity wakes that entity.',
     inputSchema: {
       ids: z.array(z.number().int()).min(1).max(20).describe('Observation ids to fetch, e.g. [412, 87].'),
       no_touch: NO_TOUCH,
@@ -228,11 +200,7 @@ function registerTools(server, auth) {
   guarded('upsert_entity', {
     title: 'Create or update entity',
     description:
-      'Create a new topic/project, or update its one-line summary. Does not touch its observations. ' +
-      'Search-gated: creating a brand-new name that is a known alias (merged away by merge_entity) redirects ' +
-      'silently to the surviving entity (result carries "redirected"); creating one that is merely similar to ' +
-      'an existing name still succeeds but the result carries "similar_entities" - check it before assuming ' +
-      'this is really new, consider merge_entity if it turns out to be the same topic.',
+      'Create a topic or update its one-line summary; observations are untouched. Creating a known alias redirects to the surviving entity ("redirected"). A merely similar name still creates but reports "similar_entities" - check them before assuming it is new.',
     inputSchema: {
       section: SECTION,
       name: z.string().describe('Entity name.'),
@@ -245,12 +213,7 @@ function registerTools(server, auth) {
   guarded('merge_entity', {
     title: 'Merge entity',
     description:
-      'Merge one entity into another - the operational half of duplicate cleanup. Copies every observation ' +
-      'from "from" into "into" (unprotected ones get a \'MERGED IN from X\' prefix; protected ones move over ' +
-      'as-is, keeping their protection and original id), records "from" as a permanent alias for "into" (so ' +
-      'add_observation/upsert_entity recreating that name redirects here automatically from then on), then ' +
-      'deletes the now-empty "from" entity. Use only after pulling get_entity on both and confirming this is a ' +
-      'real duplicate, not a related-but-distinct topic - merging those is worse than leaving them separate.',
+      'Merge a duplicate entity into another: observations move over (unprotected ones get a "MERGED IN from X" prefix; protected ones keep their id and flag), its name becomes a permanent alias, and the empty duplicate is deleted. Pull get_entity on both first - merging related-but-distinct topics is worse than leaving them apart.',
     inputSchema: {
       section: SECTION,
       from: z.string().describe('The duplicate entity name to merge away.'),
@@ -265,8 +228,7 @@ function registerTools(server, auth) {
   guarded('remove_entity', {
     title: 'Remove entity',
     description:
-      'Delete a topic/project entirely, including all of its observations. Refuses if the entity ' +
-      'contains any protected observations - unprotect them first if the deletion is really intended.',
+      'Delete a topic and all its observations. Refuses if any observation is protected.',
     inputSchema: {
       section: SECTION,
       name: z.string().describe('Entity name to delete.'),
@@ -281,10 +243,7 @@ function registerTools(server, auth) {
   guarded('add_observation', {
     title: 'Add observation',
     description:
-      'Add a fact to a topic/project. Creates the entity if it does not exist yet. ' +
-      'Use this to record current state, e.g. "deployed on port 7782" or "waiting on vendor callback". ' +
-      'Search-gated on creation same as upsert_entity: a known-alias name redirects silently ("redirected" in ' +
-      'the result); a merely-similar new name still succeeds but carries "similar_entities" - check it.',
+      'Add a fact to a topic (creates it if needed). Same creation gate as upsert_entity: alias redirect, or "similar_entities" to check.',
     inputSchema: {
       section: SECTION,
       entity: z.string().describe('Entity name this observation belongs to.'),
@@ -297,9 +256,7 @@ function registerTools(server, auth) {
   guarded('update_observation', {
     title: 'Update observation',
     description:
-      'Edit an observation in place: content changes, the ID stays stable for life, timestamp refreshes. ' +
-      'Use this instead of delete-and-recreate when a fact evolves - it keeps observation IDs usable as ' +
-      'permanent addresses (e.g. for skill files and standing rules). Allowed on protected observations.',
+      'Edit a fact in place: the id stays stable for life, the timestamp refreshes. Use instead of delete-and-recreate so ids stay valid as addresses. Allowed on protected rows.',
     inputSchema: {
       section: SECTION,
       observation_id: z.number().int().describe('The id of the observation to update.'),
@@ -314,12 +271,7 @@ function registerTools(server, auth) {
   guarded('condense_observation', {
     title: 'Condense observation',
     description:
-      'Rewrite a long, diary-style observation shorter without losing anything. The id stays the same; ' +
-      'the original text is kept in the archive (still found by search, tagged "condensed original") and ' +
-      'restore_observation puts it back. Keep current state, decisions, gotchas and numbers still needed; ' +
-      'drop the blow-by-blow. Pass an empty string to drop the observation from the live entity entirely ' +
-      '(the original is kept the same way). Refused on protected observations. Use it on what the Groom ' +
-      'Report lists as FAT.',
+      'Shorten a long observation without losing anything: the original is kept in the archive and stays searchable; the id keeps the shorter text. Empty content drops the row from the live entity. Keep current state, decisions, gotchas and numbers; drop the diary. Refused on protected rows; undo with restore_observation. Use it on what the Groom Report lists as FAT.',
     inputSchema: {
       section: SECTION,
       observation_id: z.number().int().describe('The id of the observation to condense.'),
@@ -335,8 +287,7 @@ function registerTools(server, auth) {
   guarded('restore_observation', {
     title: 'Restore observation',
     description:
-      'Undo condense_observation: put the original text of an observation back under its id. The condensed ' +
-      'text is kept in the archive instead, so the two can be swapped again.',
+      'Undo condense_observation: put the original text back under the same id. The condensed text is archived in turn, so the two can be swapped again.',
     inputSchema: {
       section: SECTION,
       observation_id: z.number().int().describe('The id of the observation to restore.'),
@@ -350,9 +301,7 @@ function registerTools(server, auth) {
   guarded('protect_observation', {
     title: 'Protect observation',
     description:
-      'Mark an observation as protected: it can no longer be deleted (remove_observation refuses), only ' +
-      'updated in place. Use for skill files, standing rules, permanent URLs, and incident lessons - ' +
-      'anything where the cost of forgetting is high and the trigger to re-learn may never come.',
+      'Make an observation undeletable (update-only): skill files, standing rules, permanent URLs, incident lessons - anything costly to forget. A protected fact keeps its whole entity awake.',
     inputSchema: {
       section: SECTION,
       observation_id: z.number().int().describe('The id of the observation to protect.'),
@@ -366,8 +315,7 @@ function registerTools(server, auth) {
   guarded('unprotect_observation', {
     title: 'Unprotect observation',
     description:
-      'Remove the protected flag from an observation so it can be deleted again. ' +
-      'Only do this deliberately - protection exists so groom passes cannot silently destroy load-bearing facts.',
+      'Lift protection so an observation can be deleted again. Deliberate only.',
     inputSchema: {
       section: SECTION,
       observation_id: z.number().int().describe('The id of the observation to unprotect.'),
@@ -381,9 +329,7 @@ function registerTools(server, auth) {
   guarded('remove_observation', {
     title: 'Remove observation',
     description:
-      'Delete a single observation by id (get the id from get_landscape or get_entity first). ' +
-      'Use this to clean up facts that are now stale or wrong. Refuses on protected observations - ' +
-      'update them instead, or unprotect first if deletion is truly intended.',
+      'Delete one observation by id. Refuses on protected rows - update them, or unprotect first.',
     inputSchema: {
       section: SECTION,
       observation_id: z.number().int().describe('The id of the observation to remove.'),
@@ -398,9 +344,7 @@ function registerTools(server, auth) {
   guarded('log_event', {
     title: 'Log event',
     description:
-      'Append a one-line entry to the history log. Use for things that happened ' +
-      '("shipped v2.0", "migrated DB to Postgres"). ' +
-      'Optionally link it to an entity/topic.',
+      'Append a one-line history entry ("shipped v2.0"), optionally linked to an entity.',
     inputSchema: {
       section: SECTION,
       content: z.string().describe('What happened, written plainly.'),
@@ -413,7 +357,7 @@ function registerTools(server, auth) {
   guarded('get_history', {
     title: 'Get history',
     description:
-      'Get recent history log entries for a section, optionally filtered to one entity/topic.',
+      'Recent history entries for a section, optionally for one entity.',
     inputSchema: {
       section: SECTION,
       limit: z.number().int().min(1).max(200).optional().describe('Max entries to return (default 20).'),
@@ -426,11 +370,7 @@ function registerTools(server, auth) {
   guarded('search', {
     title: 'Search',
     description:
-      'Search entities, observations, and history events for a keyword. Use when you need ' +
-      'to find something but do not know the exact entity name. Sleeping entities are searched too: ' +
-      'their rows come after the live ones, marked "asleep" (or "woke" when this search woke them). ' +
-      'Rows marked "archived" are the originals of observations that were condensed. Read the whole result ' +
-      'before deciding something is not in memory - and never recreate an entity that is merely asleep.',
+      'Search entities, observations and events in your section and in shared (rows carry section). Matches the exact phrase, or every query word in any order; observations are sorted by score. Sleeping rows are tagged asleep and ranked with a small penalty, one per sleeping entity; the top few sleepers the search lands on are woken ("woke"). Condensed originals come last, tagged archived. Fewer, distinctive words find more. Read the whole result before deciding something is not in memory, and never recreate an entity that is merely asleep.',
     inputSchema: {
       section: SECTION,
       query: z.string().describe('Keyword or phrase to search for.'),
@@ -441,17 +381,31 @@ function registerTools(server, auth) {
     return json(db.search(section, query, { touch: touches(args) }));
   });
 
+  // A hook or sync job's read: search's ranking, trimmed rows, no side effects.
+  guarded('recall', {
+    title: 'Recall (machine read)',
+    description:
+      'Compact search for a hook or sync job: same ranking as search, but rows are trimmed (id, entity, section, score, first 240 chars), nothing is touched or woken, and the call is not audited. Send a few key terms, not a whole prompt: every word has to match. In a normal conversation use search.',
+    inputSchema: {
+      section: SECTION,
+      query: z.string().describe('A few key terms.'),
+      limit: z.number().int().min(1).max(10).optional().describe('Rows to return (default 3).'),
+    },
+  }, async ({ section, query, limit }) => {
+    const rows = db.search(section, query, { touch: false }).observations
+      .filter((o) => !o.archived)
+      .slice(0, limit ?? 3)
+      .map((o) => ({
+        id: o.id, entity: o.entity, section: o.section, score: o.score, asleep: o.asleep,
+        text: o.content.length > 240 ? `${o.content.slice(0, 237)}...` : o.content,
+      }));
+    return json({ rows });
+  });
+
   guarded('create_reminder', {
     title: 'Create reminder',
     description:
-      'Create a time-based reminder that will automatically appear in get_landscape output ' +
-      'on or after its trigger date - no need for the user to bring it up again. ' +
-      'Use for things like cert/license expirations, "start flagging X on date Y", or anything ' +
-      'with a known future date it should resurface on. ' +
-      'Add trigger_time to make it a TIMED reminder: it becomes due at that clock time and is ' +
-      'meant to be delivered once by whatever polls list_due_reminders (a notifier, a cron job, ' +
-      'a chat bot). Without trigger_time the reminder is passive - it waits in the landscape ' +
-      'until it is dismissed.',
+      'A reminder that appears in get_landscape on or after trigger_date and stays until dismissed: cert expiries, "start flagging X on date Y". Optional trigger_time makes it TIMED: due at that clock time and delivered once by whatever polls list_due_reminders.',
     inputSchema: {
       section: SECTION,
       content: z.string().describe('The reminder text, written plainly, e.g. "TLS cert expires September 2026 - action needed."'),
@@ -467,10 +421,7 @@ function registerTools(server, auth) {
   guarded('list_due_reminders', {
     title: 'List due reminders',
     description:
-      'Everything currently due and not dismissed: passive reminders whose date has arrived ' +
-      '(due until dismissed) plus timed reminders whose date and time have arrived and that have ' +
-      'not been delivered yet. This is the endpoint an external notifier polls - it should deliver ' +
-      'only the rows that carry a trigger_time, then call mark_reminder_fired on each so it lands once.',
+      'Everything due and not dismissed: date-only reminders (due until dismissed) plus timed ones not yet fired. A notifier polls this, delivers only the rows with a trigger_time, then calls mark_reminder_fired on each.',
     inputSchema: { section: SECTION },
   }, async ({ section }) => {
     return json(db.getDueReminders(section));
@@ -479,10 +430,7 @@ function registerTools(server, auth) {
   guarded('mark_reminder_fired', {
     title: 'Mark reminder fired',
     description:
-      'Stamp a TIMED reminder as delivered so it never fires again. Call this right after actually ' +
-      'delivering it. Passive reminders (no trigger_time) have no firing step - they stay due until ' +
-      'dismissed, so use dismiss_reminder for those. Returns false if it was already stamped, which ' +
-      'makes overlapping pollers safe.',
+      'Stamp a TIMED reminder as delivered so it never fires again; safe with overlapping pollers. Does not dismiss it. Not for date-only reminders.',
     inputSchema: {
       section: SECTION,
       reminder_id: z.number().int().describe('The id of the timed reminder that was just delivered.'),
@@ -497,9 +445,7 @@ function registerTools(server, auth) {
   guarded('list_reminders', {
     title: 'List reminders',
     description:
-      'List reminders for a section, including ones not yet due. Use this to check what is ' +
-      'scheduled, or pass include_dismissed to see resolved ones too. get_landscape only shows ' +
-      'reminders that are already due - use this tool for the full picture.',
+      'All reminders for a section, including not yet due; include_dismissed adds resolved ones.',
     inputSchema: {
       section: SECTION,
       include_dismissed: z.boolean().optional().describe('Include dismissed reminders too (default false).'),
@@ -511,10 +457,7 @@ function registerTools(server, auth) {
   guarded('dismiss_reminder', {
     title: 'Dismiss reminder',
     description:
-      'Mark a reminder as handled/acknowledged so it stops appearing in get_landscape. ' +
-      'Get the id from get_landscape (for due ones) or list_reminders (for any). ' +
-      'This keeps the reminder around (dismissed) rather than deleting it - use remove_reminder ' +
-      'if it should be gone entirely.',
+      'Mark a reminder handled: it stops showing but is kept. remove_reminder deletes it.',
     inputSchema: {
       section: SECTION,
       reminder_id: z.number().int().describe('The id of the reminder to dismiss.'),
@@ -526,7 +469,8 @@ function registerTools(server, auth) {
 
   guarded('remove_reminder', {
     title: 'Remove reminder',
-    description: 'Permanently delete a reminder (dismissed or not). Use dismiss_reminder instead if you just want it to stop showing up but keep a record.',
+    description:
+      'Permanently delete a reminder, dismissed or not.',
     inputSchema: {
       section: SECTION,
       reminder_id: z.number().int().describe('The id of the reminder to delete.'),
@@ -543,9 +487,7 @@ function registerTools(server, auth) {
   guarded('pending_add', {
     title: 'Add to tray',
     description:
-      'Drop something into the tray: a message, a request, a half-finished thought, anything that ' +
-      'arrived and needs triage but should not interrupt what is happening now. Capturing is cheap ' +
-      'and reversible - when in doubt, put it in the tray rather than deciding on the spot.',
+      'Put something that arrived in the tray: a message, a request, a half-finished thought that needs triage but should not interrupt. Cheap and reversible - when in doubt, capture it here.',
     inputSchema: {
       section: SECTION,
       summary: z.string().describe('One line describing what arrived, in plain language.'),
@@ -560,9 +502,7 @@ function registerTools(server, auth) {
   guarded('pending_list', {
     title: 'List tray',
     description:
-      'List untriaged tray items, oldest first, with a "pos" field - the position is the number to ' +
-      'speak in conversation ("tray 3"), so it stays readable as ids grow. Resolved items are hidden; ' +
-      'the tray shows only what still needs a decision.',
+      'Untriaged tray items, oldest first, with "pos" - the number to use in conversation ("tray 3"). Resolved items are kept but hidden.',
     inputSchema: { section: SECTION },
   }, async ({ section }) => {
     const items = db.listPending(section).map((item, i) => ({ pos: i + 1, ...item }));

@@ -83,7 +83,7 @@ test('every tool is advertised', async () => {
   const names = res.result.tools.map((t) => t.name);
   for (const expected of ['get_landscape', 'get_observation', 'list_due_reminders',
     'mark_reminder_fired', 'pending_add', 'pending_promote', 'research_add', 'research_kill',
-    'promote_entity', 'evict_entity', 'list_entities', 'merge_entity']) {
+    'promote_entity', 'evict_entity', 'list_entities', 'merge_entity', 'recall']) {
     assert.ok(names.includes(expected), `tools/list is missing ${expected}`);
   }
 });
@@ -112,6 +112,14 @@ test('core memory tier: get_landscape is bounded by default, all:true still work
 
   const merged = await call(WORK_TOKEN, 'merge_entity', { section: 'work', from: 'HTTP Core B', into: 'HTTP Core A' });
   assert.match(textOf(merged), /Merged "HTTP Core B" into "HTTP Core A"/);
+});
+
+test('recall returns trimmed rows, and respects scope', async () => {
+  await call(WORK_TOKEN, 'add_observation', { section: 'work', entity: 'Recall me', content: `kumquat ${'x'.repeat(400)}` });
+  const { rows } = jsonOf(await call(WORK_TOKEN, 'recall', { section: 'work', query: 'kumquat' }));
+  assert.strictEqual(rows.length, 1);
+  assert.strictEqual(rows[0].text.length, 240);
+  assert.ok((await call(WORK_TOKEN, 'recall', { section: 'personal', query: 'kumquat' })).result.isError, 'scope still applies');
 });
 
 test('scope matrix: a token reaches its own section and shared, nothing else', async () => {

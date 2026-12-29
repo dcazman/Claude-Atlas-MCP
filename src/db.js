@@ -297,6 +297,38 @@ db.exec(`
 `);
 
 // ---------------------------------------------------------------------------
+// v7 MIGRATION. FTS5 keyword indexes over live observations and the archive:
+// BM25 ranking plus the porter stemmer ("deploying" finds "deployed"). They are
+// external-content indexes kept in step by triggers, so every write path
+// (including sleep, wake, condense, restore and cascaded deletes) updates them.
+// Runs after the tables above exist. A Node build without FTS5 skips this,
+// stays at v6 and searches with LIKE; the migration is retried at each start.
+// ---------------------------------------------------------------------------
+if (db.prepare('PRAGMA user_version').get().user_version < 7) {
+  const index = (table, key) => `
+    CREATE VIRTUAL TABLE ${table}_fts USING fts5(content, content='${table}', content_rowid='${key}', tokenize='porter unicode61');
+    CREATE TRIGGER ${table}_fts_ai AFTER INSERT ON ${table} BEGIN
+      INSERT INTO ${table}_fts(rowid, content) VALUES (new.${key}, new.content); END;
+    CREATE TRIGGER ${table}_fts_ad AFTER DELETE ON ${table} BEGIN
+      INSERT INTO ${table}_fts(${table}_fts, rowid, content) VALUES ('delete', old.${key}, old.content); END;
+    CREATE TRIGGER ${table}_fts_au AFTER UPDATE OF content ON ${table} BEGIN
+      INSERT INTO ${table}_fts(${table}_fts, rowid, content) VALUES ('delete', old.${key}, old.content);
+      INSERT INTO ${table}_fts(rowid, content) VALUES (new.${key}, new.content); END;
+    INSERT INTO ${table}_fts(${table}_fts) VALUES ('rebuild');`;
+  try {
+    db.exec(`BEGIN IMMEDIATE;${index('observations', 'id')}${index('obs_archive', 'archive_id')}
+      PRAGMA user_version = 7;
+      COMMIT;`);
+    console.log('atlas v7 migration complete (full-text search)');
+  } catch (e) {
+    try { db.exec('ROLLBACK'); } catch (_) { /* nothing open */ }
+    if (!/no such module: fts5/i.test(e.message)) throw e;
+    console.warn('atlas: this Node build has no FTS5 - search falls back to plain matching');
+  }
+}
+const HAS_FTS = db.prepare('PRAGMA user_version').get().user_version >= 7;
+
+// ---------------------------------------------------------------------------
 // Entity name matching helpers: token-overlap (Jaccard) similarity, used only
 // to WARN about a possible duplicate on creation - never to block or merge
 // automatically. See findSimilarEntityNames / ensureEntityChecked below.
@@ -767,6 +799,7 @@ function setObservationProtected(section, observationId, value) {
   const obs = getObservation(section, observationId);
   if (!obs) return { ok: false, reason: 'not_found' };
   db.prepare('UPDATE observations SET protected = ? WHERE id = ?').run(value ? 1 : 0, observationId);
+  touchEntity(obs.entity_id); // an edit resets the 30-day clock
   return { ok: true, observation_id: observationId, entity: obs.entity, protected: value ? 1 : 0 };
 }
 
@@ -776,6 +809,7 @@ function removeObservation(section, observationId) {
   if (!obs) return { ok: false, reason: 'not_found' };
   if (obs.protected) return { ok: false, reason: 'protected' };
   db.prepare('DELETE FROM observations WHERE id = ?').run(observationId);
+  touchEntity(obs.entity_id); // an edit resets the 30-day clock
   return { ok: true };
 }
 
@@ -984,80 +1018,124 @@ function getHistory(section, limit, entityName) {
   ).all(section, cappedLimit);
 }
 
-// Keyword search. Sleeping details stay findable: archived text is searched
-// too and ranks BELOW every live result. Sleepers get their own slots (one
-// best row per sleeping entity, up to archiveLimit) and the originals of
-// condensed observations get theirs (condensedLimit), so neither can crowd the
-// other out. The top SEARCH_TOUCH_TOP entities are touched, and a sleeping
-// entity among them is woken whole. touch=false changes nothing.
-function search(section, query, { touch = true, archiveLimit = 5, condensedLimit = 3 } = {}) {
-  const like = `%${query}%`;
+// ---------------------------------------------------------------------------
+// SEARCH. Two ways to match: the exact phrase anywhere in the text (partial
+// words included), or every word of the query in any order, stemmed when FTS5
+// is available. Each observation gets one score - a phrase hit beats a
+// words-only hit, BM25 separates rows within a tier, and a sleeping row loses a
+// little - so a strong match in a sleeper can outrank a weak live one.
+//
+// A work or personal search also covers shared, as get_landscape does; every
+// row carries its section. A sleeping entity gives its one best row (up to
+// archiveLimit) and the originals of condensed observations come last with a
+// small cap of their own, so neither can crowd out the rest. The top
+// SEARCH_TOUCH_TOP entities are touched, and at most that many sleepers are
+// woken. touch=false changes nothing.
+// ---------------------------------------------------------------------------
+const PHRASE_SCORE = 0.5;
+const WORDS_SCORE = 0.3;
+const BM25_BONUS = 0.1;      // the best BM25 row gets all of it, the rest a share
+const ASLEEP_PENALTY = 0.1;
 
-  const liveEntities = db.prepare(
-    'SELECT id, name, summary FROM entities WHERE section = ? AND asleep_at IS NULL AND (name LIKE ? OR summary LIKE ?)'
-  ).all(section, like, like);
+function queryWords(query, minLength) {
+  return [...new Set(String(query).toLowerCase().match(/[\p{L}\p{N}]+/gu) || [])].filter((w) => w.length >= minLength);
+}
 
-  const liveObs = db.prepare(
-    `SELECT o.id, o.content, o.protected, o.updated_at, ent.name AS entity, ent.id AS entity_id
-     FROM observations o JOIN entities ent ON ent.id = o.entity_id
-     WHERE ent.section = ? AND o.content LIKE ?`
-  ).all(section, like);
+// "phrase, or every word" as a LIKE condition over one column.
+function likeMatch(col, query) {
+  const words = queryWords(query, 3);
+  const all = words.length > 1 ? ` OR (${words.map(() => `${col} LIKE ?`).join(' AND ')})` : '';
+  return { sql: `(${col} LIKE ?${all})`, args: [`%${query}%`, ...(all ? words.map((w) => `%${w}%`) : [])] };
+}
 
-  const events = db.prepare(
-    `SELECT e.id, e.content, e.created_at, ent.name AS entity
-     FROM events e LEFT JOIN entities ent ON ent.id = e.entity_id
-     WHERE e.section = ? AND e.content LIKE ? ORDER BY e.created_at DESC LIMIT 50`
-  ).all(section, like);
+// Matching rows of observations / obs_archive, scored.
+function matchRows(table, key, columns, sections, query) {
+  const phrase = `%${query}%`;
+  const inSections = `ent.section IN (${sections.map(() => '?').join(',')})`;
+  const rows = new Map();
+  const add = (r, bm) => rows.set(r.row_key, { ...r, bm });
+  const select = `SELECT t.${key} AS row_key, ${columns}, t.content, t.protected, t.updated_at, t.entity_id,
+                         ent.name AS entity, ent.section AS section, (t.content LIKE ?) AS phrase`;
 
-  // Sleeping entities matched by name or by their real (archived) summary.
-  const sleepingEntities = db.prepare(
-    `SELECT ent.id, ent.name, ent.summary FROM entities ent LEFT JOIN entity_archive x ON x.entity_id = ent.id
-     WHERE ent.section = ? AND ent.asleep_at IS NOT NULL AND (ent.name LIKE ? OR x.summary LIKE ?)`
-  ).all(section, like, like);
+  const plain = likeMatch('t.content', query);
+  for (const r of db.prepare(
+    `${select} FROM ${table} t JOIN entities ent ON ent.id = t.entity_id WHERE ${inSections} AND ${plain.sql}`
+  ).all(phrase, ...sections, ...plain.args)) add(r, 0);
 
-  const archRows = db.prepare(
-    `SELECT a.archive_id, a.kind, a.id, a.content, a.protected, a.updated_at, ent.name AS entity, ent.id AS entity_id
-     FROM obs_archive a JOIN entities ent ON ent.id = a.entity_id
-     WHERE ent.section = ? AND a.content LIKE ? ORDER BY a.updated_at DESC, a.archive_id DESC LIMIT 500`
-  ).all(section, like);
-  const sleeperRows = [];
-  const condensedRows = [];
-  const seenSleeper = new Set();
-  for (const r of archRows) {
-    if (r.kind === 'sleep') {
-      if (seenSleeper.has(r.entity_id) || sleeperRows.length >= archiveLimit) continue;
-      seenSleeper.add(r.entity_id);
-      sleeperRows.push(r);
-    } else if (condensedRows.length < condensedLimit) {
-      condensedRows.push(r);
-    }
+  const terms = queryWords(query, 2);
+  if (HAS_FTS && terms.length) {
+    for (const r of db.prepare(
+      `${select}, bm25(${table}_fts) AS bm
+       FROM ${table}_fts JOIN ${table} t ON t.${key} = ${table}_fts.rowid JOIN entities ent ON ent.id = t.entity_id
+       WHERE ${table}_fts MATCH ? AND ${inSections}`
+    ).all(phrase, terms.map((w) => `"${w}"`).join(' '), ...sections)) add(r, r.bm);
   }
 
-  // Rank: live entity hits, live observations, sleeping entity hits, sleeping rows.
-  const ranked = [];
-  const pushRank = (id) => { if (id != null && !ranked.includes(id)) ranked.push(id); };
-  for (const e of liveEntities) pushRank(e.id);
-  for (const o of liveObs) pushRank(o.entity_id);
-  for (const e of sleepingEntities) pushRank(e.id);
-  for (const o of sleeperRows) pushRank(o.entity_id);
+  const best = Math.min(0, ...[...rows.values()].map((r) => r.bm)); // BM25: more negative is better
+  return [...rows.values()].map(({ row_key, bm, phrase: exact, ...r }) => ({
+    ...r, score: (exact ? PHRASE_SCORE : WORDS_SCORE) + (best ? BM25_BONUS * (bm / best) : 0),
+  }));
+}
 
-  const asleepIds = new Set([...sleepingEntities.map((e) => e.id), ...sleeperRows.map((o) => o.entity_id)]);
+function search(section, query, { touch = true, archiveLimit = 10, condensedLimit = 3 } = {}) {
+  const sections = section === 'shared' ? ['shared'] : [section, 'shared'];
+  const marks = sections.map(() => '?').join(',');
+  const byScore = (a, b) => b.score - a.score || String(b.updated_at).localeCompare(String(a.updated_at)) || b.id - a.id;
+
+  // Entities, by name or summary. A sleeper is matched on its real (archived)
+  // summary, not on its stub.
+  const name = likeMatch('ent.name', query);
+  const summary = likeMatch('CASE WHEN ent.asleep_at IS NULL THEN ent.summary ELSE x.summary END', query);
+  const entityHits = db.prepare(
+    `SELECT ent.id, ent.name, ent.summary, ent.section, ent.asleep_at
+     FROM entities ent LEFT JOIN entity_archive x ON x.entity_id = ent.id
+     WHERE ent.section IN (${marks}) AND (${name.sql} OR ${summary.sql})
+     ORDER BY (ent.asleep_at IS NOT NULL), (ent.section = 'shared'), ent.id`
+  ).all(...sections, ...name.args, ...summary.args);
+
+  const eventMatch = likeMatch('e.content', query);
+  const events = db.prepare(
+    `SELECT e.id, e.content, e.created_at, ent.name AS entity, e.section
+     FROM events e LEFT JOIN entities ent ON ent.id = e.entity_id
+     WHERE e.section IN (${marks}) AND ${eventMatch.sql} ORDER BY e.created_at DESC LIMIT 50`
+  ).all(...sections, ...eventMatch.args);
+
+  const live = matchRows('observations', 'id', 't.id', sections, query);
+  const archive = matchRows('obs_archive', 'archive_id', 't.id, t.kind', sections, query).sort(byScore);
+
+  const bestSleeper = new Map(); // one row per sleeping entity
+  for (const r of archive) if (r.kind === 'sleep' && !bestSleeper.has(r.entity_id)) bestSleeper.set(r.entity_id, r);
+  const sleepers = [...bestSleeper.values()].slice(0, archiveLimit)
+    .map((r) => ({ ...r, asleep: true, score: r.score - ASLEEP_PENALTY }));
+  const condensed = archive.filter((r) => r.kind === 'condensed').slice(0, condensedLimit)
+    .map((r) => ({ ...r, archived: 'condensed original' }));
+  const ranked = live.concat(sleepers).sort(byScore);
+
+  // Touch order: awake entity hits, then rows by score, then sleeping entity hits.
+  const order = [...new Set([
+    ...entityHits.filter((e) => !e.asleep_at).map((e) => e.id),
+    ...ranked.map((r) => r.entity_id),
+    ...entityHits.filter((e) => e.asleep_at).map((e) => e.id),
+  ])];
+  const asleepIds = new Set([...sleepers.map((r) => r.entity_id), ...entityHits.filter((e) => e.asleep_at).map((e) => e.id)]);
   const woke = new Map();
   if (touch) {
-    for (const id of ranked.slice(0, cfg.SEARCH_TOUCH_TOP)) markUsed(id);
+    for (const id of order.slice(0, cfg.SEARCH_TOUCH_TOP)) markUsed(id);
     // Same cap for waking, so one broad query cannot wake everything.
-    for (const id of ranked.filter((x) => asleepIds.has(x)).slice(0, cfg.SEARCH_TOUCH_TOP)) {
+    for (const id of order.filter((x) => asleepIds.has(x)).slice(0, cfg.SEARCH_TOUCH_TOP)) {
       if (wakeEntity(id)) woke.set(id, db.prepare('SELECT name, summary FROM entities WHERE id = ?').get(id));
     }
   }
 
-  const entities = liveEntities.concat(sleepingEntities.map((e) => (woke.has(e.id)
-    ? { id: e.id, name: e.name, summary: woke.get(e.id).summary, woke: true }
-    : { ...e, asleep: true })));
-  const strip = ({ entity_id, archive_id, kind, ...o }) => o;
-  const observations = liveObs.map(strip)
-    .concat(sleeperRows.map((o) => (woke.has(o.entity_id) ? { ...strip(o), woke: true } : { ...strip(o), asleep: true })))
-    .concat(condensedRows.map((o) => ({ ...strip(o), archived: 'condensed original' })));
+  const entities = entityHits.map(({ asleep_at, ...e }) => {
+    if (woke.has(e.id)) return { ...e, summary: woke.get(e.id).summary, woke: true };
+    return asleep_at ? { ...e, asleep: true } : e;
+  });
+  const observations = ranked.concat(condensed).map(({ entity_id, kind, asleep, ...r }) => ({
+    ...r,
+    score: Number(r.score.toFixed(3)),
+    ...(asleep ? (woke.has(entity_id) ? { woke: true } : { asleep: true }) : {}),
+  }));
 
   const out = { entities, observations, events };
   if (woke.size) out.woke = `Woken from sleep (every observation restored): ${[...woke.values()].map((w) => w.name).join('; ')}`;

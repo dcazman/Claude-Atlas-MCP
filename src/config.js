@@ -15,7 +15,7 @@ module.exports = {
   // Token caller names whose reads never touch or wake anything (sync jobs).
   NO_TOUCH_CALLERS: list(process.env.ATLAS_NO_TOUCH_CALLERS, 'groom-worker'),
   // Pure polls: answered, but never written to audit_log.
-  AUDIT_SKIP_TOOLS: list(process.env.ATLAS_AUDIT_SKIP_TOOLS, 'list_due_reminders,pending_list'),
+  AUDIT_SKIP_TOOLS: list(process.env.ATLAS_AUDIT_SKIP_TOOLS, 'list_due_reminders,pending_list,recall'),
   // The groom flags an entity whose unprotected text is over FAT_ENTITY_CHARS,
   // and any unprotected observation over FAT_OBS_CHARS.
   FAT_ENTITY_CHARS: int(process.env.ATLAS_FAT_ENTITY_CHARS, 10000),

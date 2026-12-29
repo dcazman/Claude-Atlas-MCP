@@ -1,5 +1,35 @@
 # Changelog
 
+## v6 — 2026-12-29
+
+Search that ranks, and a smaller footprint in the model's context.
+
+**Added**
+- **Full-text search** (schema v7: `observations_fts`, `obs_archive_fts`,
+  kept in step by triggers). `search` now finds every word of a query in any
+  order and any form as well as the exact phrase, and sorts observations by a
+  `score`: phrase hits first, then all-words hits, BM25 within each. Partial
+  words still match. The index is built once on the first start after
+  upgrading. On a Node build without FTS5, search falls back to plain matching.
+- **`recall`** — the same ranking in trimmed rows for hooks and sync jobs. It
+  touches, wakes and audits nothing.
+
+**Changed**
+- A `work` or `personal` search also covers `shared`, as `get_landscape`
+  already did. Every row carries its `section`.
+- A sleeping entity's row is ranked with the live ones, less a small penalty,
+  instead of always coming after them. Condensed originals still come last.
+- Tool descriptions are much shorter. They are sent to the model with every
+  conversation, so this is a direct saving.
+
+**Fixed**
+- Protecting, unprotecting or removing an observation now resets its entity's
+  30-day clock, like any other edit.
+
+**Security**
+- `cross-spawn` 7.1.2 and a current `hono`; `npm audit` reports 0
+  vulnerabilities.
+
 ## v5 — 2026-11-28
 
 Memory that only grows gets slower and noisier. This release lets it tidy

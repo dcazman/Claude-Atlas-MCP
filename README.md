@@ -131,11 +131,12 @@ So "capture now, decide later" works: whatever you drop in the tray mid-conversa
 
 ## Tools
 
-37 MCP tools.
+38 MCP tools.
 
 **Reading**
 - `get_landscape` — the bounded view of a section (with `shared` merged in): core entities with their observations, due reminders, untriaged tray items, and a count of open shelf ideas. Call at the start of a conversation to get oriented. Pass `all: true` for the old full-dump behavior.
-- `search` — keyword search across entities, observations, and history. Sleeping entities are searched too; their rows come after the live ones, marked `asleep` (or `woke`).
+- `search` — ranked keyword search across entities, observations, and history, in your section and `shared`. Finds the exact phrase, or every word of the query in any order and any form ("deploying" finds "deployed"). Sleeping entities are searched too, with a small ranking penalty, marked `asleep` (or `woke`).
+- `recall` — the same ranking in trimmed rows for a hook or sync job: nothing is touched, woken, or audited.
 - `get_entity` — one entity and its observations by name. Opening it resets its 30-day clock and wakes it if it was asleep.
 - `list_entities` — every entity in a section, core or not, with name/summary/core flag/observation count only — a lightweight full-coverage sweep, never observation bodies.
 - `get_observation` — fetch up to 20 observations directly by id. Ids are stable and never reused, which makes them a cheap way to hand specific facts from one conversation to the next.
@@ -265,7 +266,7 @@ All optional. Set via `.env` (see `.env.example`) or the environment:
 | `ATLAS_SLEEP_REPORT_ONLY_DAYS` | After the rule's first run, days it only reports before it starts sleeping anything (default 7). |
 | `ATLAS_SEARCH_TOUCH_TOP` | How many top search results count as a touch, and how many sleepers one search may wake (default 3). |
 | `ATLAS_NO_TOUCH_CALLERS` | Token caller names whose reads never touch or wake anything — for sync or export jobs (default `groom-worker`). |
-| `ATLAS_AUDIT_SKIP_TOOLS` | Read-only polls that are answered but not written to `audit_log` (default `list_due_reminders,pending_list`). Set it empty to log every call. Denied calls are always logged. |
+| `ATLAS_AUDIT_SKIP_TOOLS` | Read-only polls that are answered but not written to `audit_log` (default `list_due_reminders,pending_list,recall`). Set it empty to log every call. Denied calls are always logged. |
 | `ATLAS_FAT_ENTITY_CHARS` / `ATLAS_FAT_OBS_CHARS` | Size at which the groom flags an entity / an observation as FAT (defaults 10000 / 2000). |
 | `PORT` | Listen port (default 7784). |
 | `ATLAS_DB_PATH` | Path to the SQLite file (default `../data/atlas.db` relative to `src/`; the Docker image uses `/app/data/atlas.db`). |
@@ -297,7 +298,8 @@ See [SECURITY.md](SECURITY.md) for the threat model, deployment hardening notes,
 
 ## Changes
 
-See [CHANGELOG.md](CHANGELOG.md). The short version: v5 added the 30-day rule
+See [CHANGELOG.md](CHANGELOG.md). The short version: v6 replaced plain
+matching with ranked full-text search and shortened every tool description; v5 added the 30-day rule
 (untouched entities sleep and wake themselves) and condense/restore; v4 bounded `get_landscape`
 to a core memory tier and added entity merge/dedup tooling; v3 added the tray,
 the shelf, timed reminders, observation-id addressing, and a zero-config start.
