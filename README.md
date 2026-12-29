@@ -52,7 +52,7 @@ If that returns an `observation_id`, the whole stack works: your first memory is
 <details>
 <summary>Prebuilt image, bare Node, or your own tokens</summary>
 
-CI publishes an image on every push to `main`, if you'd rather not build:
+CI publishes an image on every push to `main` and one per release (swap `latest` for a tag such as `v6.0.0` to pin it), if you'd rather not build:
 
 ```bash
 docker run -d --name atlas -p 7784:7784 -v "$PWD/atlas-data:/app/data" \
@@ -71,6 +71,19 @@ To choose your own tokens, timezone, or groom hour instead of the defaults,
 `cp .env.example .env` and uncomment what you want. Copying it unedited changes
 nothing — every line is commented out on purpose.
 </details>
+
+### Upgrading
+
+Back up the `data` folder, then:
+
+```bash
+git pull
+docker compose up -d --build
+```
+
+Database migrations run by themselves on the first start. There is no
+downgrade path, which is what the backup is for. Read the
+[changelog](CHANGELOG.md) for behavior changes first.
 
 ## Data model
 
@@ -103,14 +116,14 @@ Nothing is destroyed on the way through. Resolved items stop showing up but keep
 
 Every entity has a **core** flag, off by default. `get_landscape` only returns core entities — that's the bounded "working memory" view, not a full dump of everything you've ever recorded. `promote_entity` and `evict_entity` move an entity into or out of that view, explicitly; nothing gets promoted automatically just by being touched or created. Eviction never deletes anything — an evicted entity is still fully there, just reachable by name (`get_entity`) or keyword (`search`) instead of showing up unasked.
 
-The reasoning: the default boot call should stay small and predictable no matter how much history you've piled up, and the explicit two-tier shape (rather than something that fades entities out automatically over time) matches how the rest of Atlas already works — nothing here happens silently. When you genuinely need everything, `get_landscape` takes `all: true`, and `list_entities` gives you a lightweight name/summary/core-flag/observation-count sweep over the whole section without dragging every observation along, for a browse pass before you decide what to promote or evict.
+The reasoning: the default boot call should stay small and predictable no matter how much history you've piled up, and what's in it should be a deliberate choice, so nothing enters or leaves core on its own. (Sleep, below, is separate: it applies only to entities outside core.) When you genuinely need everything, `get_landscape` takes `all: true`, and `list_entities` gives you a lightweight name/summary/core-flag/observation-count sweep over the whole section without dragging every observation along, for a browse pass before you decide what to promote or evict.
 
 ### The 30-day rule
 
 Memory that only grows gets slower and noisier to use, and most of what gets recorded is never looked at again. So an entity nobody has touched for 30 days **goes to sleep**: it keeps its name and id, its summary becomes a one-line `[ASLEEP since …]` stub, and its observations move to an archive under their own ids. Nothing is deleted.
 
 - **A touch** is any edit, opening it (`get_entity`, `get_observation`), or being in the top three results of a `search`. Sync jobs can read without touching (`no_touch`, or `ATLAS_NO_TOUCH_CALLERS`).
-- **Waking is automatic and whole.** Opening a sleeper, or a search landing on it, puts every observation back exactly as it was and says so (`woke`). Search looks through sleeping text too, with its own result slots, so a sleeping detail is still findable.
+- **Waking is automatic and whole.** Opening a sleeper, or a search landing on it, puts every observation back exactly as it was and says so (`woke`). Search looks through sleeping text too, ranked just below an equally good live match, so a sleeping detail is still findable.
 - **Some things never sleep:** an entity holding a protected observation, a core entity, an entity with an open reminder, and the Groom Report.
 - **Nobody has to sort anything.** Coming back to a topic keeps it awake; silence lets it sleep. There is no keep/kill prompt.
 
@@ -204,7 +217,6 @@ no deletion of your data — and, apart from the 30-day rule, report-only:
 - opens each report with a `SIZE` line (live text, entity and observation counts, how many are asleep)
 - flags `FAT` entities (over 10K characters of unprotected text) and observations (over 2K) as candidates for `condense_observation`
 - applies the 30-day rule: lists what it *would* put to sleep for the first week, then puts at most 25 entities per section to sleep each night (see above)
-
 - flags likely near-duplicate observations within an entity
 - flags dormant entities (60+ days untouched) as archive/compress candidates
 - flags long-dismissed reminders (90+ days) as removal candidates
@@ -289,8 +301,9 @@ npm test
 Every run starts from an empty database, so the suite doubles as the blank-slate
 check: schema builds from nothing, the token scope matrix holds (including that
 out-of-scope ids are indistinguishable from nonexistent ones), timed reminders
-fire exactly once, the funnel moves items the way it claims to, and putting
-an entity to sleep and waking it again loses nothing.
+fire exactly once, the funnel moves items the way it claims to, search ranks
+as described and its index never drifts, and putting an entity to sleep and
+waking it again loses nothing.
 
 ## Security
 
@@ -299,9 +312,9 @@ See [SECURITY.md](SECURITY.md) for the threat model, deployment hardening notes,
 ## Changes
 
 See [CHANGELOG.md](CHANGELOG.md). The short version: v6 replaced plain
-matching with ranked full-text search and shortened every tool description; v5 added the 30-day rule
-(untouched entities sleep and wake themselves) and condense/restore; v4 bounded `get_landscape`
-to a core memory tier and added entity merge/dedup tooling; v3 added the tray,
+matching with ranked full-text search and shortened the tool descriptions; v5
+added the 30-day rule (untouched entities sleep and wake themselves) and
+condense/restore; v4 bounded `get_landscape` to a core memory tier and added entity merge/dedup tooling; v3 added the tray,
 the shelf, timed reminders, observation-id addressing, and a zero-config start.
 
 ## License

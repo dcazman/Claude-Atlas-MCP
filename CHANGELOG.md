@@ -25,6 +25,11 @@ Search that ranks, and a smaller footprint in the model's context.
 **Fixed**
 - Protecting, unprotecting or removing an observation now resets its entity's
   30-day clock, like any other edit.
+- `docker-compose.yml` now passes every documented setting through from `.env`.
+  Before, only the token, timezone and groom hour reached the container, so
+  `ATLAS_SLEEP_DAYS=0` and the other v5 settings were silently ignored there.
+- `package.json` asks for Node 22.13+, the version the README always gave.
+- Docs checked against the code: README, SECURITY.md and `.env.example`.
 
 **Security**
 - `cross-spawn` 7.1.2 and a current `hono`; `npm audit` reports 0
@@ -84,7 +89,7 @@ behavior, set `ATLAS_SLEEP_DAYS=0`.
   touch rules, wake on open / id / write / search, the search slot rule,
   condense and restore, FAT flags, and the groom's report-only window.
 
-## Unreleased — 2026-09-02
+## v4 follow-up — 2026-09-02
 
 **Security**
 - `npm audit fix` for transitive `fast-uri` (GHSA-5jgf-p345-68v8, GHSA-f65p-4m7j-42xc,

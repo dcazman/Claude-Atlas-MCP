@@ -2,12 +2,12 @@
 
 ## Supported Versions
 
-Atlas-MCP is a single self-hosted service tracked on the `main` branch. There is no versioned release channel — only the latest commit on `main` is supported. Deployments should stay current by pulling `main` and rebuilding.
+Atlas-MCP is a single self-hosted service tracked on the `main` branch. [Releases](https://github.com/dcazman/Claude-Atlas-MCP/releases) mark notable versions, but fixes are not backported: only the latest commit on `main` is supported. Deployments should stay current by pulling `main` and rebuilding.
 
 | Version | Supported |
 |---------|-----------|
 | `main` (latest commit) | ✅ |
-| Older/pinned commits | ❌ |
+| Older releases and pinned commits | ❌ |
 
 ## Reporting a Vulnerability
 
@@ -31,7 +31,7 @@ Atlas-MCP is designed to be run **behind a private network, tunnel, or auth gate
 - **SQLite file is the entire data store.** Anyone with filesystem access to the `data/` volume (or a backup/snapshot of it) has full read/write access to all entities, observations, history, and reminders, across all sections. Protect the volume and any backups (e.g. encrypted at rest, restricted file permissions).
 - **`.env` holds the token in plaintext.** Keep it out of version control (it's git-ignored by default via `.env.example`) and restrict file permissions on the host.
 - **No input sanitization guarantees beyond standard parameterized SQLite queries.** Treat all tool inputs as untrusted if a single token's scope is ever shared across more than one trusted caller.
-- **Every tool call is written to an `audit_log` table** (caller, tool, section, allowed/denied, a short detail summary, timestamp) — both allowed and denied calls, not just failures. One exception, on by default: two read-only polls (`list_due_reminders`, `pending_list`) are answered without an audit row when allowed, because a once-a-minute notifier would otherwise be most of the log; a denied call is always logged. Set `ATLAS_AUDIT_SKIP_TOOLS=` (empty) to log every call. There's no built-in log viewer or alerting; query the SQLite table directly, or layer alerting at the auth-gateway level (e.g. mcp-auth-proxy's failed-login logging) if you want notifications rather than just a record.
+- **Every tool call is written to an `audit_log` table** (caller, tool, section, allowed/denied, a short detail summary, timestamp) — both allowed and denied calls, not just failures. One exception, on by default: three read-only calls made by pollers and hooks (`list_due_reminders`, `pending_list`, `recall`) are answered without an audit row when allowed, because they would otherwise be most of the log; a denied call is always logged. Set `ATLAS_AUDIT_SKIP_TOOLS=` (empty) to log every call. There's no built-in log viewer or alerting; query the SQLite table directly, or layer alerting at the auth-gateway level (e.g. mcp-auth-proxy's failed-login logging) if you want notifications rather than just a record.
 
 ## Best Practices for Deployment
 
@@ -39,7 +39,7 @@ Atlas-MCP is designed to be run **behind a private network, tunnel, or auth gate
 - Generate the token with the provided crypto snippet (`node -e "console.log(require('crypto').randomBytes(24).toString('hex'))"`) — don't hand-pick a short or guessable secret.
 - Rotate `ATLAS_TOKEN` if you suspect exposure (e.g. it was committed, logged, or shared). Since v2, scope a rotated token narrowly (`work`, `personal`, or `shared`) rather than reissuing a token with broader reach than the caller needs.
 - Back up `data/atlas.db` regularly, and encrypt backups if they leave the host.
-- Keep Node.js updated (Node 22+ required for built-in `node:sqlite`); apply OS security patches on the host.
+- Keep Node.js updated (22.13+ required for built-in `node:sqlite`); apply OS security patches on the host.
 - If exposing to multiple users, use mcp-auth-proxy (or similar) rather than sharing one `ATLAS_TOKEN` among them.
 
 ## Scope

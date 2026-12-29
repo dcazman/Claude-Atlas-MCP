@@ -13,5 +13,15 @@ services:
       ATLAS_TOKEN: ${ATLAS_TOKEN:-}
       ATLAS_TZ: ${ATLAS_TZ:-UTC}
       ATLAS_GROOM_HOUR: ${ATLAS_GROOM_HOUR:-4}
+      # No value here means "pass it through if .env sets it, otherwise leave it
+      # unset", so the defaults in src/config.js apply.
+      ATLAS_SLEEP_DAYS:
+      ATLAS_SLEEP_BATCH:
+      ATLAS_SLEEP_REPORT_ONLY_DAYS:
+      ATLAS_SEARCH_TOUCH_TOP:
+      ATLAS_NO_TOUCH_CALLERS:
+      ATLAS_AUDIT_SKIP_TOOLS:
+      ATLAS_FAT_ENTITY_CHARS:
+      ATLAS_FAT_OBS_CHARS:
     volumes:
       - ./data:/app/data
